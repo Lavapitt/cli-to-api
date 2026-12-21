@@ -52,27 +52,43 @@ cargo build --release
 
 ## Hermes Agent Setup
 
-Add a dedicated API key (optional if you didn't set `api_key` on `cli-to-api`) in `~/.hermes/.env`:
+Tested with **Hermes Agent v1.0.8**.
 
-```env
-CLI_TO_API_KEY=local-dummy-key
-```
+1. Start `cli-to-api` with a local API key:
 
-Configure the custom provider in `~/.hermes/config.yaml`:
+   ```bash
+   cli-to-api serve --api-key local-cli-to-api
+   ```
 
-```yaml
-model:
-  default: default
-  provider: cli_to_api
-  context_length: 65536
+2. Add the matching key in `~/.hermes/.env`:
 
-providers:
-  cli_to_api:
-    api: http://127.0.0.1:8080/v1
-    key_env: CLI_TO_API_KEY
-    default_model: default
-    transport: chat_completions
-```
+   ```env
+   CLI_TO_API_KEY=local-cli-to-api
+   ```
+
+3. Configure the custom provider in `~/.hermes/config.yaml`:
+
+   ```yaml
+   model:
+     default: gemini-4-neon-medium
+     provider: custom:cli-to-api
+     base_url: http://127.0.0.1:8080/v1
+
+   custom_providers:
+     - name: cli-to-api
+       base_url: http://127.0.0.1:8080/v1
+       key_env: CLI_TO_API_KEY
+       api_mode: chat_completions
+       model: gemini-4-neon-medium
+       context_length: 128000
+   ```
+
+4. Verify:
+
+   ```bash
+   hermes status
+   hermes chat -q "Reply with exactly: HERMES_OK" --oneshot -Q
+   ```
 
 ## Built-In Software Guardrails
 
