@@ -12,7 +12,7 @@ A cross-platform, single-binary, OpenAI-compatible HTTP wrapper for the **Antigr
   - `GET /v1/models`
   - `POST /v1/chat/completions` (non-streaming, SSE streaming, `response_format: { type: "json_schema" }`, and `reasoning_effort`).
 - **Hermes Agent tool-calling compatibility**: Translates OpenAI `tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages into `agy --json-schema` structured responses, returning standard `choices[0].message.tool_calls` (both streaming SSE and non-streaming).
-- **Chat-only isolation**: Runs each `agy` call inside a fresh temporary directory with `--disable-slash-commands` and a temporary `--settings` file that denies all local CLI tools (`permissions.deny: ["*"]`). Your harness (e.g., Hermes) owns tool execution, not `agy`.
+- **Chat-only isolation**: Runs each `agy` call inside a fresh temporary directory with `--disable-slash-commands` and a temporary `--settings` file (`agentMode: ""`, `toolPermission: "strict"`, and explicit `permissions.deny` rules covering `read_file(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, `command(*)`, and `mcp(*)`). Your harness (e.g., Hermes) owns tool execution, not `agy`.
 - **Stateless by design**: Every HTTP request formats the full `messages` history into a single prompt, so retries, edits, and branching in harnesses always stay in sync.
 - **Cross-platform safe**: Passes `--settings` and `--json-schema` as file paths (avoiding Windows shell quote stripping) and uses `kill_on_drop(true)` so disconnected clients immediately stop child CLI processes.
 

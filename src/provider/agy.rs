@@ -41,10 +41,18 @@ impl AgyProvider {
     fn prepare_temp_dir(&self, json_schema: Option<&Value>) -> Result<TempDir, ProviderError> {
         let dir = TempDir::new()?;
         let settings = json!({
-            "agentMode": "default",
-            "toolPermission": "request-review",
+            "agentMode": "",
+            "toolPermission": "strict",
             "permissions": {
-                "deny": ["*"]
+                "deny": [
+                    "read_file(*)",
+                    "write_file(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                    "command(*)",
+                    "mcp(*)"
+                ]
             }
         });
         let settings_path = dir.path().join("settings.json");
@@ -234,8 +242,16 @@ pub fn parse_models_output(raw: &str) -> Vec<String> {
                 && !line.to_ascii_lowercase().starts_with("available models")
                 && !line.starts_with("---")
         })
-        .map(|line| line.trim_start_matches(['-', '*', ' ']).trim().to_string())
+        .filter_map(|line| {
+            let trimmed = line.trim_start_matches(['-', '*', ' ']).trim();
+            if trimmed.contains('\t') {
+                trimmed.split('\t').next().map(str::trim)
+            } else {
+                Some(trimmed)
+            }
+        })
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
@@ -588,8 +604,15 @@ mod tests {
 
     #[test]
     fn parses_models_list_output() {
-        let raw = "Available models:\n  Gemini 3.6 Flash (High)\n- Claude Sonnet\n\n";
+        let raw = "Available models:\n  Gemini 3.6 Flash (High)\n- Claude Sonnet\ngemini-4-neon-high\tGemini Neon (High)\n\n";
         let models = parse_models_output(raw);
-        assert_eq!(models, vec!["Gemini 3.6 Flash (High)", "Claude Sonnet"]);
+        assert_eq!(
+            models,
+            vec![
+                "Gemini 3.6 Flash (High)",
+                "Claude Sonnet",
+                "gemini-4-neon-high"
+            ]
+        );
     }
 }
