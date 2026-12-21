@@ -70,7 +70,7 @@ Tested with **Hermes Agent v1.0.8**.
 
    ```yaml
    model:
-     default: gemini-4-neon-medium
+     default: gemini-4-neon
      provider: custom:cli-to-api
      base_url: http://127.0.0.1:8080/v1
 
@@ -79,7 +79,7 @@ Tested with **Hermes Agent v1.0.8**.
        base_url: http://127.0.0.1:8080/v1
        key_env: CLI_TO_API_KEY
        api_mode: chat_completions
-       model: gemini-4-neon-medium
+       model: gemini-4-neon
        context_length: 128000
    ```
 
