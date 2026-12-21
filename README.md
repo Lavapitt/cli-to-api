@@ -20,7 +20,7 @@ A cross-platform, single-binary, OpenAI-compatible HTTP wrapper for the **Antigr
 
 ### One-Line Setup (Linux / Raspberry Pi 5 / macOS & Windows)
 
-Downloads the single-file `cli-to-api` binary, checks/installs the official `agy` CLI (excluding Hermes), generates a local API key config, and guides you through connecting Hermes Agent:
+Launches an interactive setup wizard that lets you customize install/config directories, port, API key, optional host/rate-limit guardrails, official `agy` CLI installation (excluding Hermes), and Hermes `.env` integration — with a summary before making changes:
 
 **Linux / Raspberry Pi 5 (ARM64) / macOS:**
 
@@ -33,6 +33,8 @@ curl -fsSL https://raw.githubusercontent.com/Lavapitt/cli-to-api/main/scripts/se
 ```powershell
 irm https://raw.githubusercontent.com/Lavapitt/cli-to-api/main/scripts/setup.ps1 | iex
 ```
+
+For unattended installs with defaults, pass `--non-interactive` (Bash) or `-NonInteractive` (PowerShell).
 
 *(Note: very lightweight — the scripts are a few KB and do not compile anything. `cli-to-api` itself is a ~3 MB single binary with minimal idle RAM/CPU, so it runs comfortably on a Raspberry Pi 5 alongside Hermes.)*
 
