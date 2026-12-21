@@ -284,8 +284,8 @@ pub fn parse_agy_stream_line(line: &str) -> Result<Option<StreamEvent>, Provider
     }
 }
 
-const EFFORT_SUFFIXES: &[&str] = &["xhigh", "medium", "high", "low", "max"];
-const EFFORT_RANK: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORT_SUFFIXES: &[&str] = &["minimal", "xhigh", "medium", "ultra", "high", "low", "max"];
+const EFFORT_RANK: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 pub fn split_effort_suffix(slug: &str) -> (&str, Option<&str>) {
     for suffix in EFFORT_SUFFIXES {
@@ -303,11 +303,13 @@ pub fn split_effort_suffix(slug: &str) -> (&str, Option<&str>) {
 pub fn normalize_effort(effort: &str) -> Option<&'static str> {
     match effort.trim().to_ascii_lowercase().as_str() {
         "none" => None,
-        "minimal" | "low" => Some("low"),
+        "min" | "minimal" => Some("minimal"),
+        "low" => Some("low"),
         "med" | "medium" => Some("medium"),
         "high" => Some("high"),
-        "xhigh" | "ultra" => Some("xhigh"),
+        "xhigh" => Some("xhigh"),
         "max" => Some("max"),
+        "ultra" => Some("ultra"),
         _ => None,
     }
 }
@@ -776,9 +778,12 @@ gemini-4-neon-low\tGemini Neon (Low)
 gemini-pro-orchestrator\tOrchestrator (Carbon)
 claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
 claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
+future-model-minimal\tFuture (Minimal)
+future-model-max\tFuture (Max)
+future-model-ultra\tFuture (Ultra)
 ";
         let catalog = parse_models_catalog(raw);
-        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog.len(), 4);
         assert_eq!(catalog[0].base, "gemini-4-neon");
         assert_eq!(
             catalog[0].supported_efforts,
@@ -788,6 +793,11 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
         assert!(catalog[1].supported_efforts.is_empty());
         assert_eq!(catalog[2].base, "claude-sonnet-5-5");
         assert_eq!(catalog[2].supported_efforts, vec!["low", "high"]);
+        assert_eq!(catalog[3].base, "future-model");
+        assert_eq!(
+            catalog[3].supported_efforts,
+            vec!["minimal", "max", "ultra"]
+        );
 
         let names = parse_models_output(raw);
         assert_eq!(
@@ -795,7 +805,8 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
             vec![
                 "gemini-4-neon",
                 "gemini-pro-orchestrator",
-                "claude-sonnet-5-5"
+                "claude-sonnet-5-5",
+                "future-model"
             ]
         );
     }
@@ -805,7 +816,8 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
         let catalog = parse_models_catalog(
             "gemini-4-neon-low\tL\ngemini-4-neon-medium\tM\ngemini-4-neon-high\tH\ngemini-4-neon-xhigh\tX\n\
              gemini-pro-orchestrator\tO\n\
-             claude-sonnet-5-5-low\tSL\nclaude-sonnet-5-5-medium\tSM\nclaude-sonnet-5-5-high\tSH\n",
+             claude-sonnet-5-5-low\tSL\nclaude-sonnet-5-5-medium\tSM\nclaude-sonnet-5-5-high\tSH\n\
+             future-model-minimal\tFM\nfuture-model-max\tFX\nfuture-model-ultra\tFU\n",
         );
 
         // Base model + effort
@@ -856,7 +868,33 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
             (Some("gemini-pro-orchestrator".into()), None)
         );
 
-        // Clamping xhigh to high for claude-sonnet-5-5
+        // Preserves minimal, max, and ultra when the model supports them
+        assert_eq!(
+            resolve_model_and_effort(Some("future-model"), Some("minimal"), None, None, &catalog),
+            (Some("future-model".into()), Some("minimal".into()))
+        );
+        assert_eq!(
+            resolve_model_and_effort(Some("future-model"), Some("max"), None, None, &catalog),
+            (Some("future-model".into()), Some("max".into()))
+        );
+        assert_eq!(
+            resolve_model_and_effort(Some("future-model"), Some("ultra"), None, None, &catalog),
+            (Some("future-model".into()), Some("ultra".into()))
+        );
+
+        // Clamps minimal -> low and max/ultra -> nearest supported effort when unsupported
+        assert_eq!(
+            resolve_model_and_effort(Some("gemini-4-neon"), Some("minimal"), None, None, &catalog),
+            (Some("gemini-4-neon".into()), Some("low".into()))
+        );
+        assert_eq!(
+            resolve_model_and_effort(Some("gemini-4-neon"), Some("max"), None, None, &catalog),
+            (Some("gemini-4-neon".into()), Some("xhigh".into()))
+        );
+        assert_eq!(
+            resolve_model_and_effort(Some("gemini-4-neon"), Some("ultra"), None, None, &catalog),
+            (Some("gemini-4-neon".into()), Some("xhigh".into()))
+        );
         assert_eq!(
             resolve_model_and_effort(
                 Some("claude-sonnet-5-5"),
@@ -867,11 +905,23 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
             ),
             (Some("claude-sonnet-5-5".into()), Some("high".into()))
         );
+        assert_eq!(
+            resolve_model_and_effort(
+                Some("claude-sonnet-5-5"),
+                Some("ultra"),
+                None,
+                None,
+                &catalog
+            ),
+            (Some("claude-sonnet-5-5".into()), Some("high".into()))
+        );
 
-        // Hermes effort aliases minimal/ultra/med
-        assert_eq!(normalize_effort("minimal"), Some("low"));
+        // Hermes effort aliases & native levels
+        assert_eq!(normalize_effort("min"), Some("minimal"));
+        assert_eq!(normalize_effort("minimal"), Some("minimal"));
         assert_eq!(normalize_effort("med"), Some("medium"));
-        assert_eq!(normalize_effort("ultra"), Some("xhigh"));
+        assert_eq!(normalize_effort("max"), Some("max"));
+        assert_eq!(normalize_effort("ultra"), Some("ultra"));
         assert_eq!(normalize_effort("none"), None);
     }
 
