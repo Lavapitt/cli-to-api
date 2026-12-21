@@ -1,6 +1,6 @@
 [package]
 name = "cli-to-api"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Cross-platform, single-binary, OpenAI-compatible HTTP wrapper for AI CLIs (Antigravity agy) with built-in single-user guardrails."
 license = "MIT"
