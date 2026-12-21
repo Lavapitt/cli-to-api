@@ -81,6 +81,24 @@ Tested with **Hermes Agent v1.0.8**.
        api_mode: chat_completions
        model: gemini-4-neon
        context_length: 128000
+       # Optional: declare exact supported effort levels so Hermes hides unsupported ones
+       models:
+         gemini-4-neon:
+           reasoning_efforts: [low, medium, high, xhigh]
+         gemini-4-carbon:
+           reasoning_efforts: [low, medium, high]
+         gemini-helium:
+           reasoning_efforts: [low, medium, high, xhigh]
+         gemini-4-hydrogen:
+           reasoning_efforts: [low, medium, high, xhigh]
+         gemini-pro-orchestrator-neon:
+           reasoning_efforts: [none]
+         gemini-pro-orchestrator:
+           reasoning_efforts: [none]
+         claude-opus-5-5:
+           reasoning_efforts: [low, medium, high]
+         claude-sonnet-5-5:
+           reasoning_efforts: [low, medium, high]
    ```
 
 4. Verify:
@@ -114,6 +132,13 @@ When a rate or concurrency limit is hit, the server responds with `429 Too Many 
 | `cli-to-api serve` | Start the OpenAI-compatible HTTP server (`--config`, `--host`, `--port`, `--api-key`, `--allow-non-localhost`, `--agy-binary`, `--default-model`) |
 | `cli-to-api init` | Write a starter `cli-to-api.toml` (`--output`, `--force`) |
 | `cli-to-api check` | Verify `agy` is executable, authenticated, and list available models |
+
+## Terms of Service & Disclaimer
+
+- **Independent open-source project:** `cli-to-api` is unofficial and is **not** affiliated with, endorsed by, or sponsored by Google, Antigravity, Anthropic, OpenAI, or Nous Research.
+- **Your responsibility:** Before using this tool, review and comply with the Terms of Service and Acceptable Use Policy of every AI CLI and provider you connect—including any restrictions on automating consumer/OAuth subscription plans versus API-key or pay-as-you-go billing.
+- **Compliant-by-design boundaries:** `cli-to-api` is built as a single-user, localhost-first bridge with hard-capped concurrency and rate limits. It invokes only the official, documented `agy -p` headless CLI flags. It does **not** extract or replay OAuth tokens, spoof client headers, pool or rotate accounts, share access across multiple users, or bypass provider rate limits.
+- **No warranty:** This software is provided **"AS IS"**, without warranty of any kind. The authors accept no liability for account restrictions, billing charges, quota exhaustion, or any other consequences of its use. Use it at your own risk.
 
 ## License
 
