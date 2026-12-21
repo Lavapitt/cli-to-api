@@ -1,0 +1,104 @@
+# cli-to-api
+
+A cross-platform, single-binary, OpenAI-compatible HTTP wrapper for the **Antigravity CLI (`agy`)**, designed for single-user local harnesses such as **Hermes Agent** with built-in software guardrails.
+
+> **Responsible use & Terms of Service:** `cli-to-api` only invokes the official, documented `agy -p` headless CLI mode. It does **not** extract OAuth tokens, spoof headers, pool accounts, or rotate credentials. You are responsible for complying with your AI provider's Terms of Service. Keep this single-user and local.
+
+## Features
+
+- **Single self-contained binary** (`cli-to-api` on macOS/Linux, `cli-to-api.exe` on Windows) — zero runtime dependencies.
+- **OpenAI-compatible API**:
+  - `GET /health`
+  - `GET /v1/models`
+  - `POST /v1/chat/completions` (non-streaming, SSE streaming, `response_format: { type: "json_schema" }`, and `reasoning_effort`).
+- **Hermes Agent tool-calling compatibility**: Translates OpenAI `tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages into `agy --json-schema` structured responses, returning standard `choices[0].message.tool_calls` (both streaming SSE and non-streaming).
+- **Chat-only isolation**: Runs each `agy` call inside a fresh temporary directory with `--disable-slash-commands` and a temporary `--settings` file that denies all local CLI tools (`permissions.deny: ["*"]`). Your harness (e.g., Hermes) owns tool execution, not `agy`.
+- **Stateless by design**: Every HTTP request formats the full `messages` history into a single prompt, so retries, edits, and branching in harnesses always stay in sync.
+- **Cross-platform safe**: Passes `--settings` and `--json-schema` as file paths (avoiding Windows shell quote stripping) and uses `kill_on_drop(true)` so disconnected clients immediately stop child CLI processes.
+
+## Quickstart
+
+### 1. Prerequisites
+
+- Install and sign in to the official Antigravity CLI (`agy`).
+- Verify it works:
+  ```bash
+  cli-to-api check
+  ```
+
+### 2. Run the server (zero config)
+
+```bash
+cli-to-api serve
+```
+
+By default it listens on `http://127.0.0.1:8080`.
+
+### 3. Optional config file
+
+Generate a starter config:
+
+```bash
+cli-to-api init
+cli-to-api serve --config cli-to-api.toml
+```
+
+### Build from source
+
+```bash
+cargo build --release
+# Binary is at ./target/release/cli-to-api (or .exe on Windows)
+```
+
+## Hermes Agent Setup
+
+Add a dedicated API key (optional if you didn't set `api_key` on `cli-to-api`) in `~/.hermes/.env`:
+
+```env
+CLI_TO_API_KEY=local-dummy-key
+```
+
+Configure the custom provider in `~/.hermes/config.yaml`:
+
+```yaml
+model:
+  default: default
+  provider: cli_to_api
+  context_length: 65536
+
+providers:
+  cli_to_api:
+    api: http://127.0.0.1:8080/v1
+    key_env: CLI_TO_API_KEY
+    default_model: default
+    transport: chat_completions
+```
+
+## Built-In Software Guardrails
+
+Hard ceilings are enforced in code so the wrapper cannot accidentally flood your CLI or expose it publicly:
+
+| Guardrail | Default | Hard Ceiling |
+| --- | --- | --- |
+| Bind host | `127.0.0.1` | Off-loopback requires both `allow_non_localhost = true` and non-empty `api_key` |
+| `limits.max_concurrent` | `1` | `2` |
+| `limits.requests_per_minute` | `15` | `60` |
+| `limits.requests_per_hour` | `200` | `600` |
+| `limits.requests_per_day` | `1000` | `3000` |
+| `limits.request_timeout_secs` | `300` | `5..=900` |
+| `limits.max_output_bytes` | `4 MiB` | `32 MiB` |
+| `server.max_body_bytes` | `2 MiB` | `16 MiB` |
+
+When a rate or concurrency limit is hit, the server responds with `429 Too Many Requests`, an OpenAI-formatted error JSON body, and a `Retry-After` header.
+
+## CLI Commands
+
+| Command | Description |
+| --- | --- |
+| `cli-to-api serve` | Start the OpenAI-compatible HTTP server (`--config`, `--host`, `--port`, `--api-key`, `--allow-non-localhost`, `--agy-binary`, `--default-model`) |
+| `cli-to-api init` | Write a starter `cli-to-api.toml` (`--output`, `--force`) |
+| `cli-to-api check` | Verify `agy` is executable, authenticated, and list available models |
+
+## License
+
+MIT — see [LICENSE](LICENSE).
