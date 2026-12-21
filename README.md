@@ -18,7 +18,27 @@ A cross-platform, single-binary, OpenAI-compatible HTTP wrapper for the **Antigr
 
 ## Quickstart
 
-### 1. Prerequisites
+### One-Line Setup (Linux / Raspberry Pi 5 / macOS & Windows)
+
+Downloads the single-file `cli-to-api` binary, checks/installs the official `agy` CLI (excluding Hermes), generates a local API key config, and guides you through connecting Hermes Agent:
+
+**Linux / Raspberry Pi 5 (ARM64) / macOS:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lavapitt/cli-to-api/main/scripts/setup.sh | bash
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Lavapitt/cli-to-api/main/scripts/setup.ps1 | iex
+```
+
+*(Note: very lightweight — the scripts are a few KB and do not compile anything. `cli-to-api` itself is a ~3 MB single binary with minimal idle RAM/CPU, so it runs comfortably on a Raspberry Pi 5 alongside Hermes.)*
+
+### Manual Setup
+
+#### 1. Prerequisites
 
 - Install and sign in to the official Antigravity CLI (`agy`).
 - Verify it works:
