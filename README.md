@@ -12,9 +12,10 @@ A cross-platform, single-binary, OpenAI-compatible HTTP wrapper for the **Antigr
   - `GET /v1/models`
   - `POST /v1/chat/completions` (non-streaming, SSE streaming, `response_format: { type: "json_schema" }`, and `reasoning_effort`).
 - **Hermes Agent tool-calling compatibility**: Translates OpenAI `tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages into `agy --json-schema` structured responses, returning standard `choices[0].message.tool_calls` (both streaming SSE and non-streaming).
-- **Chat-only isolation**: Runs each `agy` call inside a fresh temporary directory with `--disable-slash-commands` and a temporary `--settings` file (`agentMode: ""`, `toolPermission: "strict"`, and explicit `permissions.deny` rules covering `read_file(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, `command(*)`, and `mcp(*)`). Your harness (e.g., Hermes) owns tool execution, not `agy`.
-- **Stateless by design**: Every HTTP request formats the full `messages` history into a single prompt, so retries, edits, and branching in harnesses always stay in sync.
-- **Cross-platform safe**: Passes `--settings` and `--json-schema` as file paths (avoiding Windows shell quote stripping) and uses `kill_on_drop(true)` so disconnected clients immediately stop child CLI processes.
+- **Chat-only isolation with reusable workspace**: Runs `agy` inside a persistent isolated temporary directory (cleaned up on exit) with `--disable-slash-commands` and a static `--settings` file (`agentMode: ""`, `toolPermission: "strict"`, and explicit `permissions.deny` rules covering `read_file(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, `command(*)`, and `mcp(*)`). Your harness (e.g., Hermes) owns tool execution, not `agy`.
+- **Stdin prompt delivery (`--input-format stream-json`)**: Sends prompts as NDJSON over `stdin` instead of command-line arguments, avoiding OS `ARG_MAX` / Linux's 128 KiB `MAX_ARG_STRLEN` (`E2BIG`) ceiling on long conversations.
+- **Prefix-matched session caching & warm workers**: Caches `(model, effort, tools, schema, messages_prefix_hash) -> conversation_id` in memory (bounded LRU + TTL) and keeps a bounded pool of warm `agy --input-format stream-json` workers alive between turns. Matching follow-ups send only the newly appended delta messages without cold-starting `agy` (falling back cleanly to `--resume` or a full stateless prompt whenever history is edited, branched, or a session expires).
+- **Cross-platform safe**: Passes `--settings` and `--json-schema` as cached file paths (avoiding Windows shell quote stripping) and uses `kill_on_drop(true)` so disconnected clients immediately stop child CLI processes.
 
 ## Quickstart
 
@@ -144,6 +145,11 @@ Hard ceilings are enforced in code so the wrapper cannot accidentally flood your
 | `limits.request_timeout_secs` | `300` | `5..=900` |
 | `limits.max_output_bytes` | `4 MiB` | `32 MiB` |
 | `server.max_body_bytes` | `2 MiB` | `16 MiB` |
+| `agy.session_cache_enabled` | `true` | `bool` |
+| `agy.session_cache_max_entries` | `32` | `128` |
+| `agy.session_cache_ttl_secs` | `1800` | `86400` |
+| `agy.max_warm_workers` | `2` | `4` (`0` disables) |
+| `agy.warm_worker_ttl_secs` | `300` | `3600` |
 
 When a rate or concurrency limit is hit, the server responds with `429 Too Many Requests`, an OpenAI-formatted error JSON body, and a `Retry-After` header.
 

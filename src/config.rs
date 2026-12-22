@@ -11,6 +11,8 @@ pub const HARD_MIN_TIMEOUT_SECS: u64 = 5;
 pub const HARD_MAX_TIMEOUT_SECS: u64 = 900;
 pub const HARD_MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 pub const HARD_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const HARD_MAX_SESSION_CACHE_ENTRIES: usize = 128;
+pub const HARD_MAX_WARM_WORKERS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -87,6 +89,17 @@ pub struct AgyConfig {
     pub default_effort: Option<String>,
     pub models: Vec<String>,
     pub extra_args: Vec<String>,
+    /// Enable prefix-matched `--resume <conversation_id>` delta session caching.
+    pub session_cache_enabled: bool,
+    /// Maximum cached conversation prefixes kept in memory (hard ceiling: 128).
+    pub session_cache_max_entries: usize,
+    /// Idle TTL in seconds for cached conversation prefixes.
+    pub session_cache_ttl_secs: u64,
+    /// Maximum persistent warm `agy --input-format stream-json` workers kept alive (0 disables, hard ceiling: 4).
+    #[serde(alias = "warm_workers")]
+    pub max_warm_workers: usize,
+    /// Idle TTL in seconds before an unused warm `agy` worker process is terminated.
+    pub warm_worker_ttl_secs: u64,
 }
 
 impl Default for AgyConfig {
@@ -97,6 +110,11 @@ impl Default for AgyConfig {
             default_effort: None,
             models: Vec::new(),
             extra_args: Vec::new(),
+            session_cache_enabled: true,
+            session_cache_max_entries: 32,
+            session_cache_ttl_secs: 1800,
+            max_warm_workers: 2,
+            warm_worker_ttl_secs: 300,
         }
     }
 }
@@ -176,6 +194,19 @@ impl Config {
                 "agy.binary must not be empty".to_string(),
             ));
         }
+        if self.agy.session_cache_enabled
+            && (self.agy.session_cache_max_entries == 0
+                || self.agy.session_cache_max_entries > HARD_MAX_SESSION_CACHE_ENTRIES)
+        {
+            return Err(ConfigError::Validation(format!(
+                "agy.session_cache_max_entries must be between 1 and {HARD_MAX_SESSION_CACHE_ENTRIES}"
+            )));
+        }
+        if self.agy.max_warm_workers > HARD_MAX_WARM_WORKERS {
+            return Err(ConfigError::Validation(format!(
+                "agy.max_warm_workers must be between 0 and {HARD_MAX_WARM_WORKERS}"
+            )));
+        }
 
         Ok(())
     }
@@ -202,11 +233,18 @@ max_output_bytes = 4194304 # hard ceiling: 33554432
 
 [agy]
 binary = "agy"
-# default_model = "gemini-2.5-pro"
-# default_effort = "medium"
+# default_model = "gemini-helium"
+# default_effort = "low"
 # Optional static fallback list returned by GET /v1/models when `agy models` is unavailable
 models = []
 extra_args = []
+# Prefix-matched `--resume <conversation_id>` delta caching (falls back to full prompt on edit/branch)
+session_cache_enabled = true
+session_cache_max_entries = 32   # hard ceiling: 128
+session_cache_ttl_secs = 1800
+# Persistent warm `agy --input-format stream-json` workers kept alive between turns (0 disables)
+max_warm_workers = 2             # hard ceiling: 4
+warm_worker_ttl_secs = 300
 "#
     }
 }
@@ -238,6 +276,9 @@ mod tests {
     fn default_toml_template_parses_and_validates() {
         let cfg: Config = toml::from_str(Config::default_toml_template()).unwrap();
         assert!(cfg.validate().is_ok());
+        assert!(cfg.agy.session_cache_enabled);
+        assert_eq!(cfg.agy.session_cache_max_entries, 32);
+        assert_eq!(cfg.agy.max_warm_workers, 2);
     }
 
     #[test]
@@ -292,6 +333,14 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.limits.request_timeout_secs = HARD_MAX_TIMEOUT_SECS + 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.agy.session_cache_max_entries = HARD_MAX_SESSION_CACHE_ENTRIES + 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.agy.max_warm_workers = HARD_MAX_WARM_WORKERS + 1;
         assert!(cfg.validate().is_err());
     }
 }

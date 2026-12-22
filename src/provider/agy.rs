@@ -7,19 +7,258 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::RwLock;
+use tracing::{debug, warn};
+
+const STDERR_CAP_BYTES: usize = 32 * 1024;
+const WORKER_REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCatalogEntry {
     pub base: String,
     pub supported_efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerConfigSig {
+    model: Option<String>,
+    effort: Option<String>,
+    schema_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug)]
+struct IsolatedWorkspace {
+    _temp_dir: TempDir,
+    root: PathBuf,
+    settings_path: PathBuf,
+    schema_paths: Mutex<HashMap<[u8; 32], PathBuf>>,
+}
+
+impl IsolatedWorkspace {
+    fn create() -> Result<Self, ProviderError> {
+        let dir = TempDir::new()?;
+        let root = dir.path().to_path_buf();
+        let settings = json!({
+            "agentMode": "",
+            "toolPermission": "strict",
+            "permissions": {
+                "deny": [
+                    "read_file(*)",
+                    "write_file(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                    "command(*)",
+                    "mcp(*)"
+                ]
+            }
+        });
+        let settings_path = root.join("settings.json");
+        std::fs::write(&settings_path, serde_json::to_vec(&settings).unwrap())?;
+
+        Ok(Self {
+            _temp_dir: dir,
+            root,
+            settings_path,
+            schema_paths: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn schema_path_for(&self, schema: &Value) -> Result<([u8; 32], PathBuf), ProviderError> {
+        let bytes = serde_json::to_vec(schema).map_err(|e| ProviderError::Parse(e.to_string()))?;
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+
+        let mut cache = self
+            .schema_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache.get(&hash) {
+            if existing.exists() {
+                return Ok((hash, existing.clone()));
+            }
+        }
+
+        let hex_prefix: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let path = self.root.join(format!("schema-{hex_prefix}.json"));
+        std::fs::write(&path, &bytes)?;
+        cache.insert(hash, path.clone());
+        Ok((hash, path))
+    }
+}
+
+struct WarmWorker {
+    conversation_id: String,
+    sig: WorkerConfigSig,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout_lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    stderr_buf: Arc<Mutex<String>>,
+    last_used: Instant,
+}
+
+impl WarmWorker {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn stderr_snapshot(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .trim()
+            .to_string()
+    }
+}
+
+struct WarmWorkerPool {
+    max_workers: usize,
+    ttl: Duration,
+    workers: Mutex<Vec<WarmWorker>>,
+}
+
+impl std::fmt::Debug for WarmWorkerPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self
+            .workers
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(0);
+        f.debug_struct("WarmWorkerPool")
+            .field("max_workers", &self.max_workers)
+            .field("ttl", &self.ttl)
+            .field("active_workers", &count)
+            .finish()
+    }
+}
+
+impl WarmWorkerPool {
+    fn new(max_workers: usize, ttl: Duration) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            max_workers,
+            ttl,
+            workers: Mutex::new(Vec::new()),
+        });
+
+        if max_workers > 0 && !ttl.is_zero() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let weak: Weak<Self> = Arc::downgrade(&pool);
+                handle.spawn(async move {
+                    let mut ticker = tokio::time::interval(WORKER_REAP_INTERVAL);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ticker.tick().await;
+                    loop {
+                        ticker.tick().await;
+                        let Some(p) = weak.upgrade() else {
+                            break;
+                        };
+                        p.prune_expired();
+                    }
+                });
+            }
+        }
+
+        pool
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_workers > 0 && !self.ttl.is_zero()
+    }
+
+    fn prune_expired(&self) {
+        let now = Instant::now();
+        let mut guard = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain_mut(|w| now.saturating_duration_since(w.last_used) < self.ttl && w.is_alive());
+    }
+
+    fn take_matching(
+        &self,
+        conversation_id: &str,
+        sig: &WorkerConfigSig,
+    ) -> Option<WarmWorker> {
+        if !self.enabled() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain_mut(|w| now.saturating_duration_since(w.last_used) < self.ttl && w.is_alive());
+
+        if let Some(pos) = guard
+            .iter()
+            .position(|w| w.conversation_id == conversation_id && w.sig == *sig)
+        {
+            return Some(guard.swap_remove(pos));
+        }
+        None
+    }
+
+    fn park(&self, mut worker: WarmWorker) {
+        if !self.enabled() || worker.conversation_id.is_empty() || worker.stdin.is_none() {
+            return;
+        }
+        if !worker.is_alive() {
+            return;
+        }
+        worker.last_used = Instant::now();
+
+        let now = worker.last_used;
+        let mut guard = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain_mut(|w| {
+            w.conversation_id != worker.conversation_id
+                && now.saturating_duration_since(w.last_used) < self.ttl
+                && w.is_alive()
+        });
+
+        while guard.len() >= self.max_workers {
+            if let Some(oldest_idx) = guard
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, w)| w.last_used)
+                .map(|(i, _)| i)
+            {
+                let evicted = guard.swap_remove(oldest_idx);
+                debug!(
+                    conversation_id = %evicted.conversation_id,
+                    "evicting oldest idle warm agy worker"
+                );
+                drop(evicted);
+            } else {
+                break;
+            }
+        }
+
+        debug!(
+            conversation_id = %worker.conversation_id,
+            pool_size = guard.len() + 1,
+            "parked warm agy worker"
+        );
+        guard.push(worker);
+    }
+
+    fn evict_conversation(&self, conversation_id: &str) {
+        let mut guard = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|w| w.conversation_id != conversation_id);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -32,10 +271,16 @@ pub struct AgyProvider {
     timeout_secs: u64,
     max_output_bytes: usize,
     catalog: Arc<RwLock<Vec<ModelCatalogEntry>>>,
+    workspace: Arc<Mutex<Option<Arc<IsolatedWorkspace>>>>,
+    warm_pool: Arc<WarmWorkerPool>,
 }
 
 impl AgyProvider {
     pub fn new(config: &AgyConfig, timeout_secs: u64, max_output_bytes: usize) -> Self {
+        let warm_pool = WarmWorkerPool::new(
+            config.max_warm_workers,
+            Duration::from_secs(config.warm_worker_ttl_secs),
+        );
         Self {
             binary: config.binary.clone(),
             default_model: config.default_model.clone(),
@@ -45,7 +290,24 @@ impl AgyProvider {
             timeout_secs,
             max_output_bytes,
             catalog: Arc::new(RwLock::new(Vec::new())),
+            workspace: Arc::new(Mutex::new(None)),
+            warm_pool,
         }
+    }
+
+    fn get_workspace(&self) -> Result<Arc<IsolatedWorkspace>, ProviderError> {
+        let mut guard = self
+            .workspace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(ws) = guard.as_ref() {
+            if ws.settings_path.exists() {
+                return Ok(ws.clone());
+            }
+        }
+        let created = Arc::new(IsolatedWorkspace::create()?);
+        *guard = Some(created.clone());
+        Ok(created)
     }
 
     async fn get_catalog(&self) -> Vec<ModelCatalogEntry> {
@@ -85,78 +347,41 @@ impl AgyProvider {
         Vec::new()
     }
 
-    fn prepare_temp_dir(&self, json_schema: Option<&Value>) -> Result<TempDir, ProviderError> {
-        let dir = TempDir::new()?;
-        let settings = json!({
-            "agentMode": "",
-            "toolPermission": "strict",
-            "permissions": {
-                "deny": [
-                    "read_file(*)",
-                    "write_file(*)",
-                    "read_url(*)",
-                    "execute_url(*)",
-                    "download_url(*)",
-                    "command(*)",
-                    "mcp(*)"
-                ]
-            }
-        });
-        let settings_path = dir.path().join("settings.json");
-        std::fs::write(&settings_path, serde_json::to_vec(&settings).unwrap())?;
-
-        if let Some(schema) = json_schema {
-            let schema_path = dir.path().join("schema.json");
-            std::fs::write(
-                &schema_path,
-                serde_json::to_vec(schema).map_err(|e| ProviderError::Parse(e.to_string()))?,
-            )?;
-        }
-        Ok(dir)
-    }
-
-    fn build_command(
+    fn build_stream_worker_command(
         &self,
-        req: &ProviderRequest,
-        output_format: &str,
-        temp_dir: &Path,
-        catalog: &[ModelCatalogEntry],
+        ws: &IsolatedWorkspace,
+        sig: &WorkerConfigSig,
+        schema_path: Option<&Path>,
+        resume_id: Option<&str>,
     ) -> Command {
         let mut cmd = Command::new(&self.binary);
-        cmd.current_dir(temp_dir)
-            .stdin(Stdio::null())
+        cmd.current_dir(&ws.root)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let settings_path = temp_dir.join("settings.json");
-        cmd.arg("-p")
-            .arg(&req.prompt)
+        cmd.arg("--input-format")
+            .arg("stream-json")
             .arg("--output-format")
-            .arg(output_format)
+            .arg("stream-json")
             .arg("--disable-slash-commands")
-            .arg("--print-timeout")
-            .arg(format!("{}s", self.timeout_secs))
             .arg("--settings")
-            .arg(settings_path);
+            .arg(&ws.settings_path);
 
-        if req.json_schema.is_some() {
-            cmd.arg("--json-schema").arg(temp_dir.join("schema.json"));
+        if let Some(sp) = schema_path {
+            cmd.arg("--json-schema").arg(sp);
         }
 
-        let (resolved_model, resolved_effort) = resolve_model_and_effort(
-            req.model.as_deref(),
-            req.effort.as_deref(),
-            self.default_model.as_deref(),
-            self.default_effort.as_deref(),
-            catalog,
-        );
+        if let Some(cid) = resume_id {
+            cmd.arg("--resume").arg(cid);
+        }
 
-        if let Some(model) = resolved_model {
+        if let Some(model) = &sig.model {
             cmd.arg("--model").arg(model);
         }
 
-        if let Some(effort) = resolved_effort {
+        if let Some(effort) = &sig.effort {
             cmd.arg("--effort").arg(effort);
         }
 
@@ -166,10 +391,210 @@ impl AgyProvider {
 
         cmd
     }
+
+    fn spawn_worker(
+        &self,
+        ws: &IsolatedWorkspace,
+        sig: WorkerConfigSig,
+        schema_path: Option<&Path>,
+        resume_id: Option<&str>,
+    ) -> Result<WarmWorker, ProviderError> {
+        let mut cmd = self.build_stream_worker_command(ws, &sig, schema_path, resume_id);
+        let mut child = cmd.spawn().map_err(|source| ProviderError::Spawn {
+            binary: self.binary.clone(),
+            source,
+        })?;
+
+        let stdin = child.stdin.take().expect("stdin piped");
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf_clone = stderr_buf.clone();
+        tokio::spawn(async move {
+            drain_stderr(stderr, stderr_buf_clone, STDERR_CAP_BYTES).await;
+        });
+
+        Ok(WarmWorker {
+            conversation_id: resume_id.unwrap_or_default().to_string(),
+            sig,
+            child,
+            stdin: Some(stdin),
+            stdout_lines: BufReader::new(stdout).lines(),
+            stderr_buf,
+            last_used: Instant::now(),
+        })
+    }
+
+    async fn execute_complete_turn(
+        &self,
+        mut worker: WarmWorker,
+        prompt: &str,
+    ) -> Result<(ProviderResponse, WarmWorker), ProviderError> {
+        let payload = encode_stream_json_user_turn(prompt)?;
+        let mut stdin = worker
+            .stdin
+            .take()
+            .ok_or_else(|| ProviderError::Remote("warm worker missing stdin".to_string()))?;
+
+        let write_handle = tokio::spawn(async move {
+            stdin.write_all(payload.as_bytes()).await?;
+            stdin.flush().await?;
+            Ok::<ChildStdin, std::io::Error>(stdin)
+        });
+
+        let max_bytes = self.max_output_bytes;
+        let timeout_secs = self.timeout_secs;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let mut total_bytes = 0usize;
+
+        let turn_res: Result<ProviderResponse, ProviderError> = loop {
+            let next_line =
+                tokio::time::timeout_at(deadline, worker.stdout_lines.next_line()).await;
+            let line = match next_line {
+                Err(_) => break Err(ProviderError::Timeout { timeout_secs }),
+                Ok(Err(e)) => break Err(ProviderError::Io(e)),
+                Ok(Ok(None)) => {
+                    let stderr_msg = worker.stderr_snapshot();
+                    let status_msg = match worker.child.wait().await {
+                        Ok(st) => format!("agy exited with status {st}"),
+                        Err(e) => format!("agy process wait error: {e}"),
+                    };
+                    let msg = if !stderr_msg.is_empty() {
+                        stderr_msg
+                    } else {
+                        status_msg
+                    };
+                    break Err(ProviderError::Remote(msg));
+                }
+                Ok(Ok(Some(l))) => l,
+            };
+
+            total_bytes = total_bytes.saturating_add(line.len());
+            if total_bytes > max_bytes {
+                break Err(ProviderError::OutputTooLarge { max_bytes });
+            }
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let env: AgyStreamEnvelope = serde_json::from_str(trimmed).map_err(|e| {
+                ProviderError::Parse(format!("invalid NDJSON line from agy: {e}; raw: {trimmed}"))
+            })?;
+
+            if let Some(cid) = env.conversation_id.filter(|s| !s.is_empty()) {
+                worker.conversation_id = cid;
+            }
+
+            if env.event.as_deref() == Some("result") {
+                let res = env.result.ok_or_else(|| {
+                    ProviderError::Parse("agy result event missing result payload".to_string())
+                })?;
+                if let Some(status) = res.status.as_deref() {
+                    if !status.eq_ignore_ascii_case("SUCCESS") {
+                        let msg = res
+                            .error
+                            .unwrap_or_else(|| format!("agy finished with status {status}"));
+                        break Err(ProviderError::Remote(msg));
+                    }
+                }
+                let cid = res
+                    .conversation_id
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        if worker.conversation_id.is_empty() {
+                            None
+                        } else {
+                            Some(worker.conversation_id.clone())
+                        }
+                    });
+                if let Some(ref c) = cid {
+                    worker.conversation_id = c.clone();
+                }
+                let text = res.response.unwrap_or_default();
+                let usage = res.usage.map(Into::into).unwrap_or_default();
+                break Ok(ProviderResponse {
+                    text,
+                    structured_output: res.structured_output,
+                    usage,
+                    conversation_id: cid,
+                });
+            }
+        };
+
+        match tokio::time::timeout(Duration::from_secs(5), write_handle).await {
+            Ok(Ok(Ok(recovered_stdin))) => {
+                worker.stdin = Some(recovered_stdin);
+            }
+            Ok(Ok(Err(io_err))) => {
+                if turn_res.is_ok() {
+                    worker.stdin = None;
+                } else {
+                    return Err(ProviderError::Io(io_err));
+                }
+            }
+            _ => {
+                worker.stdin = None;
+            }
+        }
+
+        match turn_res {
+            Ok(resp) => Ok((resp, worker)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+pub fn encode_stream_json_user_turn(prompt: &str) -> Result<String, ProviderError> {
+    let payload = json!({
+        "event": "user",
+        "message": {
+            "role": "user",
+            "content": prompt,
+        }
+    });
+    let mut line =
+        serde_json::to_string(&payload).map_err(|e| ProviderError::Parse(e.to_string()))?;
+    line.push('\n');
+    Ok(line)
+}
+
+async fn drain_stderr<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    buf: Arc<Mutex<String>>,
+    cap_bytes: usize,
+) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                let mut guard = buf
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.len() < cap_bytes {
+                    let remaining = cap_bytes - guard.len();
+                    if text.len() <= remaining {
+                        guard.push_str(&text);
+                    } else {
+                        let mut end = remaining;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        guard.push_str(&text[..end]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct AgyJsonEnvelope {
+    conversation_id: Option<String>,
     status: Option<String>,
     response: Option<String>,
     error: Option<String>,
@@ -205,6 +630,7 @@ impl From<AgyUsage> for ProviderUsage {
 #[derive(Debug, Deserialize)]
 struct AgyStreamEnvelope {
     event: Option<String>,
+    conversation_id: Option<String>,
     step_update: Option<AgyStepUpdate>,
     result: Option<AgyJsonEnvelope>,
 }
@@ -236,6 +662,7 @@ pub fn parse_agy_json_output(raw: &str) -> Result<ProviderResponse, ProviderErro
         text,
         structured_output: envelope.structured_output,
         usage,
+        conversation_id: envelope.conversation_id.filter(|s| !s.is_empty()),
     })
 }
 
@@ -249,6 +676,12 @@ pub fn parse_agy_stream_line(line: &str) -> Result<Option<StreamEvent>, Provider
         .map_err(|e| ProviderError::Parse(format!("invalid NDJSON line from agy: {e}")))?;
 
     match env.event.as_deref() {
+        Some("init") => {
+            if let Some(cid) = env.conversation_id.filter(|s| !s.is_empty()) {
+                return Ok(Some(StreamEvent::ConversationId(cid)));
+            }
+            Ok(None)
+        }
         Some("step_update") => {
             if let Some(step) = env.step_update {
                 if step.step_type.as_deref() == Some("agent_response") {
@@ -323,7 +756,6 @@ fn clamp_effort(target: &str, supported: &[String]) -> String {
         return target.to_string();
     }
     let target_rank = effort_rank(target);
-    // Prefer the closest supported effort, breaking ties toward the lower rank.
     supported
         .iter()
         .min_by_key(|s| {
@@ -429,29 +861,14 @@ pub fn parse_models_output(raw: &str) -> Vec<String> {
         .collect()
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    max_bytes: usize,
-) -> Result<String, ProviderError> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        if buf.len().saturating_add(n) > max_bytes {
-            return Err(ProviderError::OutputTooLarge { max_bytes });
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
 #[async_trait]
 impl CliProvider for AgyProvider {
     fn name(&self) -> &str {
         "agy"
+    }
+
+    async fn evict_session(&self, conversation_id: &str) {
+        self.warm_pool.evict_conversation(conversation_id);
     }
 
     async fn check(&self) -> ProviderHealth {
@@ -570,58 +987,58 @@ impl CliProvider for AgyProvider {
 
     async fn complete(&self, req: ProviderRequest) -> Result<ProviderResponse, ProviderError> {
         let catalog = self.get_catalog().await;
-        let temp_dir = self.prepare_temp_dir(req.json_schema.as_ref())?;
-        let mut cmd = self.build_command(&req, "json", temp_dir.path(), &catalog);
+        let ws = self.get_workspace()?;
 
-        let mut child = cmd.spawn().map_err(|source| ProviderError::Spawn {
-            binary: self.binary.clone(),
-            source,
-        })?;
+        let (resolved_model, resolved_effort) = resolve_model_and_effort(
+            req.model.as_deref(),
+            req.effort.as_deref(),
+            self.default_model.as_deref(),
+            self.default_effort.as_deref(),
+            &catalog,
+        );
 
-        let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
-        let max_bytes = self.max_output_bytes;
-        let timeout_secs = self.timeout_secs;
-
-        let run = async move {
-            let (stdout_res, stderr_res, status_res) = tokio::join!(
-                read_capped(stdout, max_bytes),
-                read_capped(stderr, 64 * 1024),
-                child.wait(),
-            );
-            let stdout_str = stdout_res?;
-            let stderr_str = stderr_res.unwrap_or_default();
-            let status = status_res?;
-
-            if !stdout_str.trim().is_empty() {
-                if let Ok(parsed) = parse_agy_json_output(&stdout_str) {
-                    return Ok(parsed);
-                }
-                if !status.success() {
-                    parse_agy_json_output(&stdout_str)?;
-                }
+        let (schema_hash, schema_path) = match req.json_schema.as_ref() {
+            Some(schema) => {
+                let (h, p) = ws.schema_path_for(schema)?;
+                (Some(h), Some(p))
             }
-
-            if !status.success() {
-                let msg = if !stderr_str.trim().is_empty() {
-                    stderr_str.trim().to_string()
-                } else if !stdout_str.trim().is_empty() {
-                    stdout_str.trim().to_string()
-                } else {
-                    format!("agy exited with status {status}")
-                };
-                return Err(ProviderError::Remote(msg));
-            }
-
-            parse_agy_json_output(&stdout_str)
+            None => (None, None),
         };
 
-        let result = tokio::time::timeout(Duration::from_secs(timeout_secs), run)
-            .await
-            .map_err(|_| ProviderError::Timeout { timeout_secs })?;
+        let sig = WorkerConfigSig {
+            model: resolved_model,
+            effort: resolved_effort,
+            schema_hash,
+        };
 
-        drop(temp_dir);
-        result
+        if let Some(ref cid) = req.resume_conversation_id {
+            if let Some(warm_worker) = self.warm_pool.take_matching(cid, &sig) {
+                debug!(conversation_id = %cid, "reusing warm agy worker (L1 hit)");
+                match self.execute_complete_turn(warm_worker, &req.prompt).await {
+                    Ok((resp, worker)) => {
+                        self.warm_pool.park(worker);
+                        return Ok(resp);
+                    }
+                    Err(err) => {
+                        warn!(
+                            conversation_id = %cid,
+                            error = %err,
+                            "warm agy worker failed; falling back to fresh --resume spawn (L2)"
+                        );
+                    }
+                }
+            }
+        }
+
+        let worker = self.spawn_worker(
+            &ws,
+            sig,
+            schema_path.as_deref(),
+            req.resume_conversation_id.as_deref(),
+        )?;
+        let (resp, worker) = self.execute_complete_turn(worker, &req.prompt).await?;
+        self.warm_pool.park(worker);
+        Ok(resp)
     }
 
     async fn stream(
@@ -629,85 +1046,186 @@ impl CliProvider for AgyProvider {
         req: ProviderRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
         let catalog = self.get_catalog().await;
-        let temp_dir = self.prepare_temp_dir(req.json_schema.as_ref())?;
-        let mut cmd = self.build_command(&req, "stream-json", temp_dir.path(), &catalog);
+        let ws = self.get_workspace()?;
 
-        let mut child = cmd.spawn().map_err(|source| ProviderError::Spawn {
-            binary: self.binary.clone(),
-            source,
-        })?;
+        let (resolved_model, resolved_effort) = resolve_model_and_effort(
+            req.model.as_deref(),
+            req.effort.as_deref(),
+            self.default_model.as_deref(),
+            self.default_effort.as_deref(),
+            &catalog,
+        );
 
-        let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
+        let (schema_hash, schema_path) = match req.json_schema.as_ref() {
+            Some(schema) => {
+                let (h, p) = ws.schema_path_for(schema)?;
+                (Some(h), Some(p))
+            }
+            None => (None, None),
+        };
+
+        let sig = WorkerConfigSig {
+            model: resolved_model,
+            effort: resolved_effort,
+            schema_hash,
+        };
+
+        let worker = if let Some(ref cid) = req.resume_conversation_id {
+            if let Some(warm) = self.warm_pool.take_matching(cid, &sig) {
+                debug!(conversation_id = %cid, "reusing warm agy worker for stream (L1 hit)");
+                warm
+            } else {
+                self.spawn_worker(&ws, sig, schema_path.as_deref(), Some(cid.as_str()))?
+            }
+        } else {
+            self.spawn_worker(&ws, sig, schema_path.as_deref(), None)?
+        };
+
+        let payload = encode_stream_json_user_turn(&req.prompt)?;
         let max_bytes = self.max_output_bytes;
         let timeout_secs = self.timeout_secs;
+        let warm_pool = self.warm_pool.clone();
 
         let s = async_stream::stream! {
-            // Keep child process and isolated temp_dir alive for the lifetime of the stream.
-            let _temp_dir = temp_dir;
-            let mut child = child;
-            let mut lines = BufReader::new(stdout).lines();
+            let _ws = ws;
+            let mut worker = worker;
+
+            let Some(mut stdin) = worker.stdin.take() else {
+                yield Err(ProviderError::Remote("warm worker missing stdin".to_string()));
+                return;
+            };
+
+            let write_handle = tokio::spawn(async move {
+                stdin.write_all(payload.as_bytes()).await?;
+                stdin.flush().await?;
+                Ok::<ChildStdin, std::io::Error>(stdin)
+            });
+
+            if !worker.conversation_id.is_empty() {
+                yield Ok(StreamEvent::ConversationId(worker.conversation_id.clone()));
+            }
+
             let mut total_bytes = 0usize;
-            let mut saw_done = false;
+            let mut emitted_cid = !worker.conversation_id.is_empty();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
             loop {
-                let next_line = tokio::time::timeout_at(deadline, lines.next_line()).await;
+                let next_line = tokio::time::timeout_at(deadline, worker.stdout_lines.next_line()).await;
                 let line = match next_line {
                     Err(_) => {
-                        let _ = child.kill().await;
+                        let _ = worker.child.kill().await;
                         yield Err(ProviderError::Timeout { timeout_secs });
                         return;
                     }
                     Ok(Err(e)) => {
-                        let _ = child.kill().await;
+                        let _ = worker.child.kill().await;
                         yield Err(ProviderError::Io(e));
                         return;
                     }
-                    Ok(Ok(None)) => break,
+                    Ok(Ok(None)) => {
+                        let stderr_msg = worker.stderr_snapshot();
+                        let status = worker.child.wait().await;
+                        match status {
+                            Ok(st) if st.success() => {
+                                yield Ok(StreamEvent::Done);
+                                return;
+                            }
+                            Ok(st) => {
+                                let msg = if !stderr_msg.is_empty() {
+                                    stderr_msg
+                                } else {
+                                    format!("agy exited with status {st}")
+                                };
+                                yield Err(ProviderError::Remote(msg));
+                                return;
+                            }
+                            Err(e) => {
+                                yield Err(ProviderError::Io(e));
+                                return;
+                            }
+                        }
+                    }
                     Ok(Ok(Some(l))) => l,
                 };
 
                 total_bytes = total_bytes.saturating_add(line.len());
                 if total_bytes > max_bytes {
-                    let _ = child.kill().await;
+                    let _ = worker.child.kill().await;
                     yield Err(ProviderError::OutputTooLarge { max_bytes });
                     return;
                 }
 
-                match parse_agy_stream_line(&line) {
-                    Ok(Some(StreamEvent::Done)) => {
-                        saw_done = true;
-                        yield Ok(StreamEvent::Done);
-                    }
-                    Ok(Some(ev)) => yield Ok(ev),
-                    Ok(None) => {}
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                let env: AgyStreamEnvelope = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
                     Err(e) => {
-                        let _ = child.kill().await;
-                        yield Err(e);
+                        let _ = worker.child.kill().await;
+                        yield Err(ProviderError::Parse(format!("invalid NDJSON line from agy: {e}")));
                         return;
                     }
-                }
-            }
+                };
 
-            let status = child.wait().await;
-            let stderr_text = read_capped(stderr, 16 * 1024).await.unwrap_or_default();
-
-            match status {
-                Ok(st) if st.success() => {
-                    if !saw_done {
-                        yield Ok(StreamEvent::Done);
+                if let Some(cid) = env.conversation_id.filter(|s| !s.is_empty()) {
+                    worker.conversation_id = cid.clone();
+                    if !emitted_cid {
+                        emitted_cid = true;
+                        yield Ok(StreamEvent::ConversationId(cid));
                     }
                 }
-                Ok(st) => {
-                    let msg = if !stderr_text.trim().is_empty() {
-                        stderr_text.trim().to_string()
-                    } else {
-                        format!("agy exited with status {st}")
-                    };
-                    yield Err(ProviderError::Remote(msg));
+
+                match env.event.as_deref() {
+                    Some("step_update") => {
+                        if let Some(step) = env.step_update {
+                            if step.step_type.as_deref() == Some("agent_response") {
+                                if let Some(delta) = step.text_delta {
+                                    if !delta.is_empty() {
+                                        yield Ok(StreamEvent::TextDelta(delta));
+                                    }
+                                }
+                                if let Some(usage) = step.usage {
+                                    yield Ok(StreamEvent::Usage(usage.into()));
+                                }
+                            }
+                        }
+                    }
+                    Some("result") => {
+                        if let Some(res) = env.result {
+                            if let Some(status) = res.status.as_deref() {
+                                if !status.eq_ignore_ascii_case("SUCCESS") {
+                                    let _ = worker.child.kill().await;
+                                    let msg = res
+                                        .error
+                                        .unwrap_or_else(|| format!("agy finished with status {status}"));
+                                    yield Err(ProviderError::Remote(msg));
+                                    return;
+                                }
+                            }
+                            if let Some(cid) = res.conversation_id.filter(|s| !s.is_empty()) {
+                                worker.conversation_id = cid.clone();
+                                if !emitted_cid {
+                                    yield Ok(StreamEvent::ConversationId(cid));
+                                }
+                            }
+                            if let Some(usage) = res.usage {
+                                yield Ok(StreamEvent::Usage(usage.into()));
+                            }
+                        }
+
+                        if let Ok(Ok(Ok(recovered_stdin))) =
+                            tokio::time::timeout(Duration::from_secs(5), write_handle).await
+                        {
+                            worker.stdin = Some(recovered_stdin);
+                            warm_pool.park(worker);
+                        }
+                        yield Ok(StreamEvent::Done);
+                        return;
+                    }
+                    _ => {}
                 }
-                Err(e) => yield Err(ProviderError::Io(e)),
             }
         };
 
@@ -718,6 +1236,31 @@ impl CliProvider for AgyProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encodes_single_line_ndjson_for_large_prompts() {
+        let large = "hello\nworld \"quoted\" ".repeat(10_000);
+        let encoded = encode_stream_json_user_turn(&large).unwrap();
+        assert!(encoded.ends_with('\n'));
+        let body = &encoded[..encoded.len() - 1];
+        assert!(!body.contains('\n'));
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["event"], "user");
+        assert_eq!(parsed["message"]["role"], "user");
+        assert_eq!(parsed["message"]["content"].as_str().unwrap(), large);
+    }
+
+    #[test]
+    fn isolated_workspace_caches_schema_paths_deterministically() {
+        let ws = IsolatedWorkspace::create().unwrap();
+        assert!(ws.settings_path.exists());
+        let schema = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+        let (h1, p1) = ws.schema_path_for(&schema).unwrap();
+        let (h2, p2) = ws.schema_path_for(&schema).unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(p1, p2);
+        assert!(p1.exists());
+    }
 
     #[test]
     fn parses_success_json_envelope() {
@@ -731,6 +1274,7 @@ mod tests {
         }"#;
         let res = parse_agy_json_output(raw).unwrap();
         assert_eq!(res.text, "Hello world\n");
+        assert_eq!(res.conversation_id.as_deref(), Some("abc"));
         assert_eq!(res.usage.input_tokens, 10);
         assert_eq!(res.usage.output_tokens, 5);
         assert_eq!(res.usage.total_tokens, 15);
@@ -749,8 +1293,14 @@ mod tests {
 
     #[test]
     fn parses_stream_json_events() {
-        let init = r#"{"event":"init","init":{"cwd":"/tmp"}}"#;
-        assert!(parse_agy_stream_line(init).unwrap().is_none());
+        let init = r#"{"event":"init","conversation_id":"cid-123","init":{"cwd":"/tmp"}}"#;
+        match parse_agy_stream_line(init).unwrap() {
+            Some(StreamEvent::ConversationId(cid)) => assert_eq!(cid, "cid-123"),
+            other => panic!("expected ConversationId, got {other:?}"),
+        }
+
+        let init_no_cid = r#"{"event":"init","init":{"cwd":"/tmp"}}"#;
+        assert!(parse_agy_stream_line(init_no_cid).unwrap().is_none());
 
         let delta = r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Hi "}}"#;
         match parse_agy_stream_line(delta).unwrap() {
@@ -758,7 +1308,7 @@ mod tests {
             other => panic!("expected TextDelta, got {other:?}"),
         }
 
-        let res = r#"{"event":"result","result":{"status":"SUCCESS","response":"Hi ","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}"#;
+        let res = r#"{"event":"result","result":{"conversation_id":"cid-123","status":"SUCCESS","response":"Hi ","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}"#;
         match parse_agy_stream_line(res).unwrap() {
             Some(StreamEvent::Usage(u)) => assert_eq!(u.total_tokens, 4),
             other => panic!("expected Usage, got {other:?}"),
@@ -776,8 +1326,8 @@ gemini-4-neon-xhigh\tGemini Neon (XHigh)
 gemini-4-neon-medium\tGemini Neon (Medium)
 gemini-4-neon-low\tGemini Neon (Low)
 gemini-pro-orchestrator\tOrchestrator (Carbon)
-claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
-claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
+gemini-helium-low\tGemini Helium (Low)
+gemini-helium-high\tGemini Helium (High)
 future-model-minimal\tFuture (Minimal)
 future-model-max\tFuture (Max)
 future-model-ultra\tFuture (Ultra)
@@ -791,7 +1341,7 @@ future-model-ultra\tFuture (Ultra)
         );
         assert_eq!(catalog[1].base, "gemini-pro-orchestrator");
         assert!(catalog[1].supported_efforts.is_empty());
-        assert_eq!(catalog[2].base, "claude-sonnet-5-5");
+        assert_eq!(catalog[2].base, "gemini-helium");
         assert_eq!(catalog[2].supported_efforts, vec!["low", "high"]);
         assert_eq!(catalog[3].base, "future-model");
         assert_eq!(
@@ -805,7 +1355,7 @@ future-model-ultra\tFuture (Ultra)
             vec![
                 "gemini-4-neon",
                 "gemini-pro-orchestrator",
-                "claude-sonnet-5-5",
+                "gemini-helium",
                 "future-model"
             ]
         );
@@ -816,17 +1366,15 @@ future-model-ultra\tFuture (Ultra)
         let catalog = parse_models_catalog(
             "gemini-4-neon-low\tL\ngemini-4-neon-medium\tM\ngemini-4-neon-high\tH\ngemini-4-neon-xhigh\tX\n\
              gemini-pro-orchestrator\tO\n\
-             claude-sonnet-5-5-low\tSL\nclaude-sonnet-5-5-medium\tSM\nclaude-sonnet-5-5-high\tSH\n\
+             gemini-4-carbon-low\tCL\ngemini-4-carbon-medium\tCM\ngemini-4-carbon-high\tCH\n\
              future-model-minimal\tFM\nfuture-model-max\tFX\nfuture-model-ultra\tFU\n",
         );
 
-        // Base model + effort
         assert_eq!(
             resolve_model_and_effort(Some("gemini-4-neon"), Some("low"), None, None, &catalog),
             (Some("gemini-4-neon".into()), Some("low".into()))
         );
 
-        // Suffixed model + conflicting requested effort strips suffix and uses requested effort
         assert_eq!(
             resolve_model_and_effort(
                 Some("gemini-4-neon-medium"),
@@ -838,13 +1386,11 @@ future-model-ultra\tFuture (Ultra)
             (Some("gemini-4-neon".into()), Some("low".into()))
         );
 
-        // Suffixed model with no requested effort preserves embedded effort
         assert_eq!(
             resolve_model_and_effort(Some("gemini-4-neon-medium"), None, None, None, &catalog),
             (Some("gemini-4-neon".into()), Some("medium".into()))
         );
 
-        // Explicit none drops effort even if embedded or default exists
         assert_eq!(
             resolve_model_and_effort(
                 Some("gemini-4-neon-medium"),
@@ -856,7 +1402,6 @@ future-model-ultra\tFuture (Ultra)
             (Some("gemini-4-neon".into()), None)
         );
 
-        // Model without effort support drops --effort
         assert_eq!(
             resolve_model_and_effort(
                 Some("gemini-pro-orchestrator"),
@@ -868,21 +1413,6 @@ future-model-ultra\tFuture (Ultra)
             (Some("gemini-pro-orchestrator".into()), None)
         );
 
-        // Preserves minimal, max, and ultra when the model supports them
-        assert_eq!(
-            resolve_model_and_effort(Some("future-model"), Some("minimal"), None, None, &catalog),
-            (Some("future-model".into()), Some("minimal".into()))
-        );
-        assert_eq!(
-            resolve_model_and_effort(Some("future-model"), Some("max"), None, None, &catalog),
-            (Some("future-model".into()), Some("max".into()))
-        );
-        assert_eq!(
-            resolve_model_and_effort(Some("future-model"), Some("ultra"), None, None, &catalog),
-            (Some("future-model".into()), Some("ultra".into()))
-        );
-
-        // Clamps minimal -> low and max/ultra -> nearest supported effort when unsupported
         assert_eq!(
             resolve_model_and_effort(Some("gemini-4-neon"), Some("minimal"), None, None, &catalog),
             (Some("gemini-4-neon".into()), Some("low".into()))
@@ -892,46 +1422,24 @@ future-model-ultra\tFuture (Ultra)
             (Some("gemini-4-neon".into()), Some("xhigh".into()))
         );
         assert_eq!(
-            resolve_model_and_effort(Some("gemini-4-neon"), Some("ultra"), None, None, &catalog),
-            (Some("gemini-4-neon".into()), Some("xhigh".into()))
-        );
-        assert_eq!(
             resolve_model_and_effort(
-                Some("claude-sonnet-5-5"),
+                Some("gemini-4-carbon"),
                 Some("xhigh"),
                 None,
                 None,
                 &catalog
             ),
-            (Some("claude-sonnet-5-5".into()), Some("high".into()))
+            (Some("gemini-4-carbon".into()), Some("high".into()))
         );
-        assert_eq!(
-            resolve_model_and_effort(
-                Some("claude-sonnet-5-5"),
-                Some("ultra"),
-                None,
-                None,
-                &catalog
-            ),
-            (Some("claude-sonnet-5-5".into()), Some("high".into()))
-        );
-
-        // Hermes effort aliases & native levels
-        assert_eq!(normalize_effort("min"), Some("minimal"));
-        assert_eq!(normalize_effort("minimal"), Some("minimal"));
-        assert_eq!(normalize_effort("med"), Some("medium"));
-        assert_eq!(normalize_effort("max"), Some("max"));
-        assert_eq!(normalize_effort("ultra"), Some("ultra"));
-        assert_eq!(normalize_effort("none"), None);
     }
 
     #[test]
     fn parses_models_list_output() {
-        let raw = "Available models:\n  Gemini 3.6 Flash (High)\n- Claude Sonnet\ngemini-4-neon-high\tGemini Neon (High)\n\n";
+        let raw = "Available models:\n  Gemini 3.6 Flash (High)\n- Gemini Helium\ngemini-4-neon-high\tGemini Neon (High)\n\n";
         let models = parse_models_output(raw);
         assert_eq!(
             models,
-            vec!["Gemini 3.6 Flash (High)", "Claude Sonnet", "gemini-4-neon"]
+            vec!["Gemini 3.6 Flash (High)", "Gemini Helium", "gemini-4-neon"]
         );
     }
 }

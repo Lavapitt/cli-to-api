@@ -1,14 +1,18 @@
 use crate::config::Config;
 use crate::limits::{Guardrails, LimitError};
 use crate::openai::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, Choice, ChunkChoice,
-    ChunkDelta, ChunkFunctionCall, ChunkToolCall, ModelObject, ModelsListResponse,
-    OpenAiErrorResponse, ResponseMessage, Usage,
+    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Choice,
+    ChunkChoice, ChunkDelta, ChunkFunctionCall, ChunkToolCall, MessageContent, ModelObject,
+    ModelsListResponse, OpenAiErrorResponse, ResponseMessage, Usage,
 };
 use crate::prompt::{
-    flatten_messages, parse_tool_envelope, tool_response_json_schema, tools_are_active, ParsedTurn,
+    flatten_delta_messages, flatten_messages, parse_tool_envelope, tool_response_json_schema,
+    tools_are_active, ParsedTurn,
 };
-use crate::provider::{CliProvider, ProviderError, ProviderRequest, ProviderUsage, StreamEvent};
+use crate::provider::{
+    CliProvider, ProviderError, ProviderRequest, ProviderResponse, ProviderUsage, StreamEvent,
+};
+use crate::session_cache::SessionCache;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -23,12 +27,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 pub struct AppState {
     pub config: Config,
     pub guardrails: Arc<Guardrails>,
     pub provider: Arc<dyn CliProvider>,
+    pub session_cache: Option<Arc<SessionCache>>,
+}
+
+impl AppState {
+    pub fn from_config(
+        config: Config,
+        guardrails: Arc<Guardrails>,
+        provider: Arc<dyn CliProvider>,
+    ) -> Self {
+        let session_cache = if config.agy.session_cache_enabled
+            && config.agy.session_cache_max_entries > 0
+            && config.agy.session_cache_ttl_secs > 0
+        {
+            Some(Arc::new(SessionCache::new(
+                config.agy.session_cache_max_entries,
+                std::time::Duration::from_secs(config.agy.session_cache_ttl_secs),
+            )))
+        } else {
+            None
+        };
+        Self {
+            config,
+            guardrails,
+            provider,
+            session_cache,
+        }
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -136,9 +168,67 @@ fn to_usage(u: ProviderUsage) -> Usage {
     }
 }
 
+/// Computes per-turn delta usage when `agy` returns cumulative conversation usage on `--resume`.
+fn compute_turn_usage(raw: &ProviderUsage, prev: Option<&ProviderUsage>) -> ProviderUsage {
+    let Some(p) = prev else {
+        return raw.clone();
+    };
+    let input = if raw.input_tokens > p.input_tokens {
+        raw.input_tokens - p.input_tokens
+    } else {
+        raw.input_tokens
+    };
+    let output = if raw.output_tokens > p.output_tokens {
+        raw.output_tokens - p.output_tokens
+    } else {
+        raw.output_tokens
+    };
+    ProviderUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: input.saturating_add(output),
+    }
+}
+
 fn sse_json<T: serde::Serialize>(payload: &T) -> Event {
     let data = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
     Event::default().data(data)
+}
+
+async fn complete_with_resume_fallback(
+    state: &AppState,
+    provider_req: ProviderRequest,
+    full_prompt: &str,
+) -> Result<(ProviderResponse, bool), ProviderError> {
+    let resumed_cid = provider_req.resume_conversation_id.clone();
+    match state.provider.complete(provider_req.clone()).await {
+        Ok(resp) => Ok((resp, resumed_cid.is_some())),
+        Err(err) => {
+            if let Some(cid) = resumed_cid {
+                warn!(
+                    conversation_id = %cid,
+                    error = %err,
+                    "resumed session failed; invalidating cache and retrying with full stateless prompt"
+                );
+                if let Some(cache) = &state.session_cache {
+                    cache.invalidate_conversation(&cid);
+                }
+                state.provider.evict_session(&cid).await;
+
+                let retry_req = ProviderRequest {
+                    prompt: full_prompt.to_string(),
+                    model: provider_req.model,
+                    effort: provider_req.effort,
+                    json_schema: provider_req.json_schema,
+                    resume_conversation_id: None,
+                };
+                let resp = state.provider.complete(retry_req).await?;
+                Ok((resp, false))
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -215,6 +305,10 @@ async fn chat_completions_handler(
         .clone()
         .or_else(|| state.config.agy.default_model.clone())
         .unwrap_or_else(|| "default".to_string());
+    let effort_key = req
+        .reasoning_effort
+        .clone()
+        .or_else(|| state.config.agy.default_effort.clone());
     let include_usage = req
         .stream_options
         .as_ref()
@@ -224,12 +318,6 @@ async fn chat_completions_handler(
     let created = unix_timestamp();
 
     let active_tools = tools_are_active(req.tools.as_deref(), req.tool_choice.as_ref());
-    let prompt = flatten_messages(
-        &req.messages,
-        req.tools.as_deref(),
-        req.tool_choice.as_ref(),
-    );
-
     let json_schema = if active_tools {
         Some(tool_response_json_schema())
     } else {
@@ -242,22 +330,114 @@ async fn chat_completions_handler(
         })
     };
 
+    let schema_sig = SessionCache::hash_schema_context(
+        if active_tools {
+            req.tools.as_deref()
+        } else {
+            None
+        },
+        json_schema.as_ref(),
+    );
+
+    let full_prompt = flatten_messages(
+        &req.messages,
+        req.tools.as_deref(),
+        req.tool_choice.as_ref(),
+    );
+
+    let cache_hit = state.session_cache.as_ref().and_then(|cache| {
+        cache.lookup_longest_prefix(
+            Some(model_name.as_str()),
+            effort_key.as_deref(),
+            &schema_sig,
+            &req.messages,
+        )
+    });
+
+    let (prompt, resume_conversation_id, prev_usage) = if let Some(hit) = cache_hit {
+        let delta = flatten_delta_messages(
+            &req.messages[hit.split_index..],
+            req.tools.as_deref(),
+            req.tool_choice.as_ref(),
+        );
+        info!(
+            model = %model_name,
+            session_cache = "hit",
+            conversation_id = %hit.conversation_id,
+            prefix_msgs = hit.split_index,
+            delta_msgs = req.messages.len() - hit.split_index,
+            delta_bytes = delta.len(),
+            full_bytes = full_prompt.len(),
+            "using cached conversation prefix"
+        );
+        (delta, Some(hit.conversation_id), Some(hit.prev_usage))
+    } else {
+        info!(
+            model = %model_name,
+            session_cache = "miss",
+            total_msgs = req.messages.len(),
+            prompt_bytes = full_prompt.len(),
+            "starting fresh conversation turn"
+        );
+        (full_prompt.clone(), None, None)
+    };
+
     let provider_req = ProviderRequest {
         prompt,
         model: req.model.clone(),
         effort: req.reasoning_effort.clone(),
         json_schema,
+        resume_conversation_id,
     };
 
     if active_tools {
-        let resp = match state.provider.complete(provider_req).await {
-            Ok(r) => r,
-            Err(err) => return map_provider_error(err),
-        };
+        let (resp, used_resume) =
+            match complete_with_resume_fallback(&state, provider_req, &full_prompt).await {
+                Ok(r) => r,
+                Err(err) => return map_provider_error(err),
+            };
         drop(permit);
 
         let parsed = parse_tool_envelope(resp.structured_output.as_ref(), &resp.text);
-        let usage = to_usage(resp.usage);
+        let turn_usage = compute_turn_usage(
+            &resp.usage,
+            if used_resume {
+                prev_usage.as_ref()
+            } else {
+                None
+            },
+        );
+        let usage = to_usage(turn_usage);
+
+        // Record updated conversation transcript (including generated tool call IDs) for next turn.
+        if let (Some(cache), Some(cid)) = (&state.session_cache, resp.conversation_id) {
+            let assistant_msg = match &parsed {
+                ParsedTurn::Message(text) => ChatMessage {
+                    role: "assistant".to_string(),
+                    content: Some(MessageContent::Text(text.clone())),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                ParsedTurn::ToolCalls { content, calls } => ChatMessage {
+                    role: "assistant".to_string(),
+                    content: content.clone().map(MessageContent::Text),
+                    name: None,
+                    tool_calls: Some(calls.clone()),
+                    tool_call_id: None,
+                },
+            };
+            let mut next_history = req.messages;
+            next_history.push(assistant_msg);
+            cache.store(
+                Some(model_name.as_str()),
+                effort_key.as_deref(),
+                &schema_sig,
+                &next_history,
+                cid,
+                resp.usage,
+            );
+        }
 
         if req.stream {
             return tool_turn_sse(
@@ -305,11 +485,40 @@ async fn chat_completions_handler(
     }
 
     if !req.stream {
-        let resp = match state.provider.complete(provider_req).await {
-            Ok(r) => r,
-            Err(err) => return map_provider_error(err),
-        };
+        let (resp, used_resume) =
+            match complete_with_resume_fallback(&state, provider_req, &full_prompt).await {
+                Ok(r) => r,
+                Err(err) => return map_provider_error(err),
+            };
         drop(permit);
+
+        let turn_usage = compute_turn_usage(
+            &resp.usage,
+            if used_resume {
+                prev_usage.as_ref()
+            } else {
+                None
+            },
+        );
+
+        if let (Some(cache), Some(cid)) = (&state.session_cache, resp.conversation_id) {
+            let mut next_history = req.messages;
+            next_history.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: Some(MessageContent::Text(resp.text.clone())),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            });
+            cache.store(
+                Some(model_name.as_str()),
+                effort_key.as_deref(),
+                &schema_sig,
+                &next_history,
+                cid,
+                resp.usage,
+            );
+        }
 
         return Json(ChatCompletionResponse {
             id: completion_id,
@@ -325,20 +534,55 @@ async fn chat_completions_handler(
                 },
                 finish_reason: "stop",
             }],
-            usage: to_usage(resp.usage),
+            usage: to_usage(turn_usage),
         })
         .into_response();
     }
 
-    let mut provider_stream = match state.provider.stream(provider_req).await {
-        Ok(s) => s,
-        Err(err) => return map_provider_error(err),
+    let resumed_cid = provider_req.resume_conversation_id.clone();
+    let (mut provider_stream, used_resume) = match state.provider.stream(provider_req.clone()).await
+    {
+        Ok(s) => (s, resumed_cid.is_some()),
+        Err(err) => {
+            if let Some(cid) = resumed_cid {
+                warn!(
+                    conversation_id = %cid,
+                    error = %err,
+                    "resumed stream failed on open; retrying with full stateless prompt"
+                );
+                if let Some(cache) = &state.session_cache {
+                    cache.invalidate_conversation(&cid);
+                }
+                state.provider.evict_session(&cid).await;
+                let retry_req = ProviderRequest {
+                    prompt: full_prompt,
+                    model: provider_req.model,
+                    effort: provider_req.effort,
+                    json_schema: provider_req.json_schema,
+                    resume_conversation_id: None,
+                };
+                match state.provider.stream(retry_req).await {
+                    Ok(s) => (s, false),
+                    Err(retry_err) => return map_provider_error(retry_err),
+                }
+            } else {
+                return map_provider_error(err);
+            }
+        }
     };
+
+    let session_cache = state.session_cache.clone();
+    let req_messages = req.messages;
+    let cache_model = model_name.clone();
+    let cache_effort = effort_key;
 
     let s = async_stream::stream! {
         // Hold concurrency permit until stream completes or client disconnects.
         let _permit = permit;
-        let mut last_usage: Option<Usage> = None;
+        let mut last_raw_usage: Option<ProviderUsage> = None;
+        let mut captured_cid: Option<String> = None;
+        let mut accumulated_text = String::new();
+        let mut completed_cleanly = false;
 
         // Opening role chunk per OpenAI SSE convention.
         yield Ok::<Event, Infallible>(sse_json(&ChatCompletionChunk {
@@ -360,7 +604,11 @@ async fn chat_completions_handler(
 
         while let Some(item) = provider_stream.next().await {
             match item {
+                Ok(StreamEvent::ConversationId(cid)) => {
+                    captured_cid = Some(cid);
+                }
                 Ok(StreamEvent::TextDelta(text)) => {
+                    accumulated_text.push_str(&text);
                     yield Ok(sse_json(&ChatCompletionChunk {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -379,15 +627,39 @@ async fn chat_completions_handler(
                     }));
                 }
                 Ok(StreamEvent::Usage(u)) => {
-                    last_usage = Some(to_usage(u));
+                    last_raw_usage = Some(u);
                 }
-                Ok(StreamEvent::Done) => break,
+                Ok(StreamEvent::Done) => {
+                    completed_cleanly = true;
+                    break;
+                }
                 Err(err) => {
                     let err_payload = OpenAiErrorResponse::new(err.to_string(), "server_error", None);
                     yield Ok(sse_json(&err_payload));
                     yield Ok(Event::default().data("[DONE]"));
                     return;
                 }
+            }
+        }
+
+        if completed_cleanly {
+            if let (Some(cache), Some(cid)) = (&session_cache, captured_cid) {
+                let mut next_history = req_messages;
+                next_history.push(ChatMessage {
+                    role: "assistant".to_string(),
+                    content: Some(MessageContent::Text(accumulated_text)),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+                cache.store(
+                    Some(cache_model.as_str()),
+                    cache_effort.as_deref(),
+                    &schema_sig,
+                    &next_history,
+                    cid,
+                    last_raw_usage.clone().unwrap_or_default(),
+                );
             }
         }
 
@@ -405,14 +677,22 @@ async fn chat_completions_handler(
         }));
 
         if include_usage {
-            if let Some(usage) = last_usage {
+            if let Some(raw_u) = last_raw_usage {
+                let turn_u = compute_turn_usage(
+                    &raw_u,
+                    if used_resume {
+                        prev_usage.as_ref()
+                    } else {
+                        None
+                    },
+                );
                 yield Ok(sse_json(&ChatCompletionChunk {
                     id: completion_id,
                     object: "chat.completion.chunk",
                     created,
                     model: model_name,
                     choices: vec![],
-                    usage: Some(usage),
+                    usage: Some(to_usage(turn_u)),
                 }));
             }
         }

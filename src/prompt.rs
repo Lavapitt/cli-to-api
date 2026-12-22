@@ -19,6 +19,62 @@ pub fn tools_are_active(tools: Option<&[ToolDefinition]>, tool_choice: Option<&V
     !matches!(tool_choice, Some(Value::String(s)) if s == "none")
 }
 
+fn append_tool_choice_directive(out: &mut String, tool_choice: Option<&Value>) {
+    if let Some(choice) = tool_choice {
+        match choice {
+            Value::String(s) if s == "required" => {
+                out.push_str("You MUST invoke at least one tool in this turn.\n");
+            }
+            Value::Object(map) => {
+                if let Some(name) = map
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    out.push_str(&format!(
+                        "You MUST invoke the tool named \"{name}\" in this turn.\n"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_message_block(out: &mut String, msg: &ChatMessage) {
+    let role = msg.role.to_ascii_uppercase();
+    if let Some(name) = msg.name.as_deref() {
+        out.push_str(&format!("[{role} name={name}]"));
+    } else {
+        out.push_str(&format!("[{role}]"));
+    }
+    if let Some(id) = msg.tool_call_id.as_deref() {
+        out.push_str(&format!(" (tool_call_id={id})"));
+    }
+    out.push('\n');
+
+    if let Some(content) = &msg.content {
+        let text = content.as_text();
+        if !text.is_empty() {
+            out.push_str(&text);
+            out.push('\n');
+        }
+    }
+
+    if let Some(calls) = &msg.tool_calls {
+        if !calls.is_empty() {
+            out.push_str("Tool calls requested:\n");
+            for call in calls {
+                out.push_str(&format!(
+                    "- id={} name={} arguments={}\n",
+                    call.id, call.function.name, call.function.arguments
+                ));
+            }
+        }
+    }
+    out.push('\n');
+}
+
 pub fn flatten_messages(
     messages: &[ChatMessage],
     tools: Option<&[ToolDefinition]>,
@@ -42,61 +98,36 @@ pub fn flatten_messages(
              - To request tool calls: {\"type\":\"tool_calls\",\"content\":null,\"tool_calls\":[{\"name\":\"<tool_name>\",\"arguments\":{...}}]}\n\
              Only call tools listed above. Put tool arguments as a JSON object under \"arguments\".\n",
         );
-        if let Some(choice) = tool_choice {
-            match choice {
-                Value::String(s) if s == "required" => {
-                    out.push_str("You MUST invoke at least one tool in this turn.\n");
-                }
-                Value::Object(map) => {
-                    if let Some(name) = map
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(Value::as_str)
-                    {
-                        out.push_str(&format!(
-                            "You MUST invoke the tool named \"{name}\" in this turn.\n"
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
+        append_tool_choice_directive(&mut out, tool_choice);
         out.push('\n');
     }
 
     out.push_str("=== CONVERSATION ===\n");
     for msg in messages {
-        let role = msg.role.to_ascii_uppercase();
-        if let Some(name) = msg.name.as_deref() {
-            out.push_str(&format!("[{role} name={name}]"));
-        } else {
-            out.push_str(&format!("[{role}]"));
-        }
-        if let Some(id) = msg.tool_call_id.as_deref() {
-            out.push_str(&format!(" (tool_call_id={id})"));
-        }
-        out.push('\n');
+        format_message_block(&mut out, msg);
+    }
 
-        if let Some(content) = &msg.content {
-            let text = content.as_text();
-            if !text.is_empty() {
-                out.push_str(&text);
-                out.push('\n');
-            }
-        }
+    out.push_str("[ASSISTANT]\n");
+    out
+}
 
-        if let Some(calls) = &msg.tool_calls {
-            if !calls.is_empty() {
-                out.push_str("Tool calls requested:\n");
-                for call in calls {
-                    out.push_str(&format!(
-                        "- id={} name={} arguments={}\n",
-                        call.id, call.function.name, call.function.arguments
-                    ));
-                }
-            }
-        }
+/// Formats only the newly appended messages for a resumed/warm session turn.
+pub fn flatten_delta_messages(
+    delta_messages: &[ChatMessage],
+    tools: Option<&[ToolDefinition]>,
+    tool_choice: Option<&Value>,
+) -> String {
+    let mut out = String::new();
+    if tools_are_active(tools, tool_choice) {
+        out.push_str(
+            "Continue the conversation. Do NOT invoke local CLI tools; respond STRICTLY with the JSON tool/message envelope schema.\n",
+        );
+        append_tool_choice_directive(&mut out, tool_choice);
         out.push('\n');
+    }
+
+    for msg in delta_messages {
+        format_message_block(&mut out, msg);
     }
 
     out.push_str("[ASSISTANT]\n");
@@ -279,6 +310,24 @@ mod tests {
         assert!(prompt.contains("Weather in Paris?"));
         assert!(prompt.contains("tool_call_id=call_abc"));
         assert!(prompt.contains("{\"temp_c\":18}"));
+        assert!(prompt.ends_with("[ASSISTANT]\n"));
+    }
+
+    #[test]
+    fn flattens_delta_messages_concisely() {
+        let delta = vec![ChatMessage {
+            role: "tool".to_string(),
+            content: Some(MessageContent::Text("{\"temp_c\":21}".to_string())),
+            name: Some("get_weather".to_string()),
+            tool_calls: None,
+            tool_call_id: Some("call_xyz".to_string()),
+        }];
+        let tools = vec![sample_tool()];
+        let prompt = flatten_delta_messages(&delta, Some(&tools), Some(&json!("required")));
+        assert!(!prompt.contains("AVAILABLE TOOLS"));
+        assert!(prompt.contains("MUST invoke at least one tool"));
+        assert!(prompt.contains("tool_call_id=call_xyz"));
+        assert!(prompt.contains("{\"temp_c\":21}"));
         assert!(prompt.ends_with("[ASSISTANT]\n"));
     }
 

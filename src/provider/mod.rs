@@ -12,6 +12,7 @@ pub struct ProviderRequest {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub json_schema: Option<Value>,
+    pub resume_conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -26,10 +27,12 @@ pub struct ProviderResponse {
     pub text: String,
     pub structured_output: Option<Value>,
     pub usage: ProviderUsage,
+    pub conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    ConversationId(String),
     TextDelta(String),
     Usage(ProviderUsage),
     Done,
@@ -74,4 +77,5 @@ pub trait CliProvider: Send + Sync {
         &self,
         req: ProviderRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>;
+    async fn evict_session(&self, _conversation_id: &str) {}
 }

@@ -1,0 +1,424 @@
+use crate::openai::{ChatMessage, ToolDefinition};
+use crate::provider::ProviderUsage;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    model: String,
+    effort: String,
+    schema_sig: [u8; 32],
+    messages_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct CachedEntry {
+    conversation_id: String,
+    cumulative_usage: ProviderUsage,
+    last_used: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionHit {
+    pub conversation_id: String,
+    pub split_index: usize,
+    pub prev_usage: ProviderUsage,
+}
+
+pub struct SessionCache {
+    max_entries: usize,
+    ttl: Duration,
+    entries: Mutex<HashMap<SessionKey, CachedEntry>>,
+}
+
+impl SessionCache {
+    pub fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries,
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Computes a deterministic SHA-256 signature for the active tool set and response schema.
+    pub fn hash_schema_context(
+        tools: Option<&[ToolDefinition]>,
+        json_schema: Option<&Value>,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        if let Some(defs) = tools {
+            hasher.update(b"tools:");
+            if let Ok(bytes) = serde_json::to_vec(defs) {
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+        } else {
+            hasher.update(b"tools:none");
+        }
+        if let Some(schema) = json_schema {
+            hasher.update(b"|schema:");
+            if let Ok(bytes) = serde_json::to_vec(schema) {
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+        } else {
+            hasher.update(b"|schema:none");
+        }
+        hasher.finalize().into()
+    }
+
+    /// Finds the longest cached prefix `messages[0..split]` (with `1 <= split < messages.len()`)
+    /// matching `(model, effort, schema_sig)`.
+    pub fn lookup_longest_prefix(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        schema_sig: &[u8; 32],
+        messages: &[ChatMessage],
+    ) -> Option<SessionHit> {
+        if self.max_entries == 0 || self.ttl.is_zero() || messages.len() < 2 {
+            return None;
+        }
+
+        let norm_model = normalize_opt(model);
+        let norm_effort = normalize_opt(effort);
+        let prefix_hashes = compute_prefix_hashes(messages);
+
+        let now = Instant::now();
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_expired(&mut map, now, self.ttl);
+
+        for split in (1..messages.len()).rev() {
+            let key = SessionKey {
+                model: norm_model.clone(),
+                effort: norm_effort.clone(),
+                schema_sig: *schema_sig,
+                messages_hash: prefix_hashes[split - 1],
+            };
+            if let Some(entry) = map.get_mut(&key) {
+                entry.last_used = now;
+                return Some(SessionHit {
+                    conversation_id: entry.conversation_id.clone(),
+                    split_index: split,
+                    prev_usage: entry.cumulative_usage.clone(),
+                });
+            }
+        }
+
+        None
+    }
+
+    /// Stores a completed conversation transcript hash -> `conversation_id`.
+    pub fn store(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        schema_sig: &[u8; 32],
+        messages: &[ChatMessage],
+        conversation_id: String,
+        cumulative_usage: ProviderUsage,
+    ) {
+        if self.max_entries == 0
+            || self.ttl.is_zero()
+            || messages.is_empty()
+            || conversation_id.trim().is_empty()
+        {
+            return;
+        }
+
+        let prefix_hashes = compute_prefix_hashes(messages);
+        let Some(&messages_hash) = prefix_hashes.last() else {
+            return;
+        };
+
+        let key = SessionKey {
+            model: normalize_opt(model),
+            effort: normalize_opt(effort),
+            schema_sig: *schema_sig,
+            messages_hash,
+        };
+
+        let now = Instant::now();
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_expired(&mut map, now, self.ttl);
+
+        if !map.contains_key(&key) && map.len() >= self.max_entries {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+
+        map.insert(
+            key,
+            CachedEntry {
+                conversation_id,
+                cumulative_usage,
+                last_used: now,
+            },
+        );
+    }
+
+    /// Removes all cached entries associated with `conversation_id`.
+    pub fn invalidate_conversation(&self, conversation_id: &str) {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, v| v.conversation_id != conversation_id);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+fn normalize_opt(s: Option<&str>) -> String {
+    s.map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default()
+}
+
+fn prune_expired(map: &mut HashMap<SessionKey, CachedEntry>, now: Instant, ttl: Duration) {
+    map.retain(|_, v| now.saturating_duration_since(v.last_used) < ttl);
+}
+
+fn compute_prefix_hashes(messages: &[ChatMessage]) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut hasher = Sha256::new();
+
+    for (idx, msg) in messages.iter().enumerate() {
+        hasher.update((idx as u64).to_le_bytes());
+        update_field(&mut hasher, b"role", msg.role.trim().as_bytes());
+        update_opt_field(&mut hasher, b"name", msg.name.as_deref());
+        update_opt_field(&mut hasher, b"tool_call_id", msg.tool_call_id.as_deref());
+
+        let text = msg
+            .content
+            .as_ref()
+            .map(|c| c.as_text())
+            .unwrap_or_default();
+        update_field(&mut hasher, b"content", text.as_bytes());
+
+        if let Some(calls) = &msg.tool_calls {
+            hasher.update(b"tc:");
+            hasher.update((calls.len() as u64).to_le_bytes());
+            for call in calls {
+                update_field(&mut hasher, b"id", call.id.as_bytes());
+                update_field(&mut hasher, b"fn", call.function.name.as_bytes());
+                update_field(&mut hasher, b"args", call.function.arguments.as_bytes());
+            }
+        } else {
+            hasher.update(b"tc:0");
+        }
+
+        out.push(hasher.clone().finalize().into());
+    }
+
+    out
+}
+
+fn update_field(hasher: &mut Sha256, tag: &[u8], data: &[u8]) {
+    hasher.update(tag);
+    hasher.update(b"=");
+    hasher.update((data.len() as u64).to_le_bytes());
+    hasher.update(data);
+    hasher.update(b";");
+}
+
+fn update_opt_field(hasher: &mut Sha256, tag: &[u8], opt: Option<&str>) {
+    match opt {
+        Some(val) => update_field(hasher, tag, val.as_bytes()),
+        None => {
+            hasher.update(tag);
+            hasher.update(b"=NONE;");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openai::{FunctionCall, FunctionDefinition, MessageContent, ToolCall};
+    use serde_json::json;
+
+    fn msg(role: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: Some(MessageContent::Text(text.to_string())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    #[test]
+    fn hits_on_appended_user_and_multi_tool_messages() {
+        let cache = SessionCache::new(8, Duration::from_secs(60));
+        let sig = SessionCache::hash_schema_context(None, None);
+
+        let turn1 = vec![msg("user", "Hello"), msg("assistant", "Hi there!")];
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn1,
+            "conv-1".to_string(),
+            ProviderUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                total_tokens: 120,
+            },
+        );
+
+        let turn2_req = vec![
+            msg("user", "Hello"),
+            msg("assistant", "Hi there!"),
+            msg("user", "What's 2+2?"),
+        ];
+        let hit = cache
+            .lookup_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &turn2_req)
+            .expect("expected prefix hit");
+        assert_eq!(hit.conversation_id, "conv-1");
+        assert_eq!(hit.split_index, 2);
+        assert_eq!(hit.prev_usage.input_tokens, 100);
+
+        let mut turn3 = turn2_req;
+        turn3.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            name: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "call_1".to_string(),
+                call_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "calc".to_string(),
+                    arguments: "{\"expr\":\"2+2\"}".to_string(),
+                },
+            }]),
+            tool_call_id: None,
+        });
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn3,
+            "conv-1".to_string(),
+            ProviderUsage::default(),
+        );
+
+        let mut turn4_req = turn3;
+        turn4_req.push(ChatMessage {
+            role: "tool".to_string(),
+            content: Some(MessageContent::Text("4".to_string())),
+            name: Some("calc".to_string()),
+            tool_calls: None,
+            tool_call_id: Some("call_1".to_string()),
+        });
+        turn4_req.push(msg("user", "Double check it"));
+
+        let hit2 = cache
+            .lookup_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &turn4_req)
+            .expect("expected multi-message hit");
+        assert_eq!(hit2.split_index, 4);
+    }
+
+    #[test]
+    fn misses_on_model_effort_schema_or_history_edit() {
+        let cache = SessionCache::new(8, Duration::from_secs(60));
+        let sig1 = SessionCache::hash_schema_context(None, None);
+        let tool = vec![ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "ping".to_string(),
+                description: None,
+                parameters: Some(json!({"type":"object"})),
+            },
+        }];
+        let sig2 = SessionCache::hash_schema_context(Some(&tool), None);
+
+        let turn1 = vec![msg("user", "Hello"), msg("assistant", "Hi")];
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig1,
+            &turn1,
+            "conv-1".to_string(),
+            ProviderUsage::default(),
+        );
+
+        let turn2 = vec![
+            msg("user", "Hello"),
+            msg("assistant", "Hi"),
+            msg("user", "Next"),
+        ];
+        assert!(cache
+            .lookup_longest_prefix(Some("gemini-4-neon"), Some("low"), &sig1, &turn2)
+            .is_none());
+        assert!(cache
+            .lookup_longest_prefix(Some("gemini-helium"), Some("high"), &sig1, &turn2)
+            .is_none());
+        assert!(cache
+            .lookup_longest_prefix(Some("gemini-helium"), Some("low"), &sig2, &turn2)
+            .is_none());
+        let edited = vec![
+            msg("user", "Hello (edited)"),
+            msg("assistant", "Hi"),
+            msg("user", "Next"),
+        ];
+        assert!(cache
+            .lookup_longest_prefix(Some("gemini-helium"), Some("low"), &sig1, &edited)
+            .is_none());
+    }
+
+    #[test]
+    fn enforces_lru_eviction_and_invalidation() {
+        let cache = SessionCache::new(2, Duration::from_secs(60));
+        let sig = SessionCache::hash_schema_context(None, None);
+
+        cache.store(
+            None,
+            None,
+            &sig,
+            &[msg("user", "A"), msg("assistant", "1")],
+            "c1".to_string(),
+            ProviderUsage::default(),
+        );
+        cache.store(
+            None,
+            None,
+            &sig,
+            &[msg("user", "B"), msg("assistant", "2")],
+            "c2".to_string(),
+            ProviderUsage::default(),
+        );
+        assert_eq!(cache.len(), 2);
+
+        cache.store(
+            None,
+            None,
+            &sig,
+            &[msg("user", "C"), msg("assistant", "3")],
+            "c3".to_string(),
+            ProviderUsage::default(),
+        );
+        assert_eq!(cache.len(), 2);
+
+        cache.invalidate_conversation("c3");
+        assert_eq!(cache.len(), 1);
+    }
+}

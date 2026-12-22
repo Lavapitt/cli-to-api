@@ -4,9 +4,11 @@ use cli_to_api::limits::Guardrails;
 use cli_to_api::provider::agy::AgyProvider;
 use cli_to_api::provider::CliProvider;
 use cli_to_api::server::{build_router, AppState};
+use cli_to_api::session_cache::SessionCache;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
@@ -175,6 +177,18 @@ async fn run(cli: Cli) -> Result<(), String> {
                 cfg.limits.max_output_bytes,
             ));
 
+            let session_cache = if cfg.agy.session_cache_enabled
+                && cfg.agy.session_cache_max_entries > 0
+                && cfg.agy.session_cache_ttl_secs > 0
+            {
+                Some(Arc::new(SessionCache::new(
+                    cfg.agy.session_cache_max_entries,
+                    Duration::from_secs(cfg.agy.session_cache_ttl_secs),
+                )))
+            } else {
+                None
+            };
+
             info!(
                 host = %cfg.server.host,
                 port = cfg.server.port,
@@ -184,6 +198,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 rpd = cfg.limits.requests_per_day,
                 timeout_secs = cfg.limits.request_timeout_secs,
                 auth_enabled = cfg.server.api_key.is_some(),
+                session_cache_enabled = session_cache.is_some(),
+                max_warm_workers = cfg.agy.max_warm_workers,
                 "starting cli-to-api"
             );
 
@@ -191,6 +207,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 config: cfg,
                 guardrails,
                 provider,
+                session_cache,
             });
             let router = build_router(state);
 
