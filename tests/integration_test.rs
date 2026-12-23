@@ -1,21 +1,22 @@
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
-use cli_to_api::config::{AgyConfig, Config};
+#[cfg(unix)]
+use cli_to_api::config::AgyConfig;
+use cli_to_api::config::Config;
 use cli_to_api::limits::Guardrails;
+#[cfg(unix)]
 use cli_to_api::provider::agy::AgyProvider;
 use cli_to_api::provider::{
     CliProvider, ProviderError, ProviderHealth, ProviderRequest, ProviderResponse, ProviderUsage,
     StreamEvent,
 };
 use cli_to_api::server::{build_router, AppState};
-use cli_to_api::session_cache::SessionCache;
 use futures::stream::BoxStream;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
@@ -28,6 +29,7 @@ struct MockProvider {
     hold: Option<Arc<Notify>>,
     conversation_id: Option<String>,
     fail_on_resume: AtomicBool,
+    fail_in_stream_on_resume: AtomicBool,
 }
 
 impl MockProvider {
@@ -41,6 +43,7 @@ impl MockProvider {
             hold: None,
             conversation_id: Some("mock-conv-1".to_string()),
             fail_on_resume: AtomicBool::new(false),
+            fail_in_stream_on_resume: AtomicBool::new(false),
         }
     }
 
@@ -106,14 +109,21 @@ impl CliProvider for MockProvider {
         let is_resume = req.resume_conversation_id.is_some();
         self.requests.lock().unwrap().push(req);
         if is_resume && self.fail_on_resume.load(Ordering::SeqCst) {
-            return Err(ProviderError::Remote("stream conversation expired".to_string()));
+            return Err(ProviderError::Remote(
+                "stream conversation expired".to_string(),
+            ));
         }
+        let fail_in_stream = is_resume && self.fail_in_stream_on_resume.load(Ordering::SeqCst);
         let chunks = self.stream_chunks.clone();
         let hold = self.hold.clone();
         let cid = self.conversation_id.clone();
         let s = async_stream::stream! {
             if let Some(notify) = hold {
                 notify.notified().await;
+            }
+            if fail_in_stream {
+                yield Err(ProviderError::Remote("stream resume expired".to_string()));
+                return;
             }
             if let Some(c) = cid {
                 yield Ok(StreamEvent::ConversationId(c));
@@ -134,23 +144,7 @@ impl CliProvider for MockProvider {
 
 fn build_app(config: Config, provider: Arc<dyn CliProvider>) -> axum::Router {
     let guardrails = Arc::new(Guardrails::new(&config.limits));
-    let session_cache = if config.agy.session_cache_enabled
-        && config.agy.session_cache_max_entries > 0
-        && config.agy.session_cache_ttl_secs > 0
-    {
-        Some(Arc::new(SessionCache::new(
-            config.agy.session_cache_max_entries,
-            Duration::from_secs(config.agy.session_cache_ttl_secs),
-        )))
-    } else {
-        None
-    };
-    let state = Arc::new(AppState {
-        config,
-        guardrails,
-        provider,
-        session_cache,
-    });
+    let state = Arc::new(AppState::from_config(config, guardrails, provider));
     build_router(state)
 }
 
@@ -302,6 +296,7 @@ async fn hermes_tool_calling_non_streaming_and_streaming() {
         hold: None,
         conversation_id: Some("tool-conv-1".to_string()),
         fail_on_resume: AtomicBool::new(false),
+        fail_in_stream_on_resume: AtomicBool::new(false),
     });
     let app = build_app(Config::default(), provider.clone());
 
@@ -443,7 +438,11 @@ async fn session_cache_resumes_and_falls_back_cleanly_on_error() {
         .await
         .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
-    assert!(provider.last_request().unwrap().resume_conversation_id.is_none());
+    assert!(provider
+        .last_request()
+        .unwrap()
+        .resume_conversation_id
+        .is_none());
 
     // Turn 2: cache hit -> delta prompt + --resume
     let turn2 = json!({
@@ -503,7 +502,10 @@ async fn session_cache_resumes_and_falls_back_cleanly_on_error() {
     assert!(final_req.resume_conversation_id.is_none());
     assert!(final_req.prompt.contains("Secret is ALPHA"));
     assert!(final_req.prompt.contains("One more time"));
-    assert_eq!(provider.evicted.lock().unwrap().as_slice(), &["mock-conv-1"]);
+    assert_eq!(
+        provider.evicted.lock().unwrap().as_slice(),
+        &["mock-conv-1"]
+    );
 }
 
 #[tokio::test]
@@ -612,6 +614,7 @@ async fn concurrency_limit_returns_429_while_in_flight() {
         hold: Some(notify.clone()),
         conversation_id: Some("hold-conv".to_string()),
         fail_on_resume: AtomicBool::new(false),
+        fail_in_stream_on_resume: AtomicBool::new(false),
     });
     let app = build_app(Config::default(), provider);
 
@@ -653,13 +656,164 @@ async fn concurrency_limit_returns_429_while_in_flight() {
 }
 
 #[tokio::test]
+async fn branching_after_turn_two_misses_session_cache() {
+    let provider = Arc::new(MockProvider::simple("Reply"));
+    let app = build_app(Config::default(), provider.clone());
+
+    let turn1 = json!({
+        "model": "gemini-helium",
+        "messages": [{"role": "user", "content": "U1"}],
+        "stream": false
+    });
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(turn1.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    let turn2 = json!({
+        "model": "gemini-helium",
+        "messages": [
+            {"role": "user", "content": "U1"},
+            {"role": "assistant", "content": "Reply"},
+            {"role": "user", "content": "U2"}
+        ],
+        "stream": false
+    });
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(turn2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(
+        provider
+            .last_request()
+            .unwrap()
+            .resume_conversation_id
+            .as_deref(),
+        Some("mock-conv-1")
+    );
+
+    // Edit U2 (branching from [U1, Reply]) -> MUST miss session cache and send full prompt.
+    let branched = json!({
+        "model": "gemini-helium",
+        "messages": [
+            {"role": "user", "content": "U1"},
+            {"role": "assistant", "content": "Reply"},
+            {"role": "user", "content": "U2-edited"}
+        ],
+        "stream": false
+    });
+    let r3 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(branched.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let req3 = provider.last_request().unwrap();
+    assert!(req3.resume_conversation_id.is_none());
+    assert!(req3.prompt.contains("U1"));
+    assert!(req3.prompt.contains("U2-edited"));
+}
+
+#[tokio::test]
+async fn streaming_resume_error_inside_stream_falls_back_statelessly() {
+    let provider = Arc::new(MockProvider::simple("unused"));
+    let app = build_app(Config::default(), provider.clone());
+
+    let turn1 = json!({
+        "model": "gemini-helium",
+        "messages": [{"role": "user", "content": "Start secret"}],
+        "stream": true
+    });
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(turn1.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let _ = r1.into_body().collect().await.unwrap().to_bytes();
+
+    // Simulate a resumed stream that opens Ok(stream) but yields Err as its first item.
+    provider
+        .fail_in_stream_on_resume
+        .store(true, Ordering::SeqCst);
+    let turn2 = json!({
+        "model": "gemini-helium",
+        "messages": [
+            {"role": "user", "content": "Start secret"},
+            {"role": "assistant", "content": "Hello world!"},
+            {"role": "user", "content": "Continue stream"}
+        ],
+        "stream": true
+    });
+    let r2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(turn2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let text =
+        String::from_utf8(r2.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(text.contains("\"Hello \""));
+    assert!(text.contains("\"world!\""));
+    assert!(text.contains("data: [DONE]"));
+    assert!(!text.contains("stream resume expired"));
+
+    let final_req = provider.last_request().unwrap();
+    assert!(final_req.resume_conversation_id.is_none());
+    assert!(final_req.prompt.contains("Start secret"));
+    assert!(final_req.prompt.contains("Continue stream"));
+    assert_eq!(
+        provider.evicted.lock().unwrap().as_slice(),
+        &["mock-conv-1"]
+    );
+}
+
+// This subprocess test uses a POSIX /bin/sh mock script to test warm-worker reuse and 180 KiB stdin.
+#[cfg(unix)]
+#[tokio::test]
 async fn agy_provider_subprocess_reuses_warm_worker_and_handles_large_stdin() {
     use futures::StreamExt;
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::TempDir::new().unwrap();
 
-    #[cfg(unix)]
     let script_path = {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.path().join("mock-agy.sh");
         let script = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -720,9 +874,6 @@ exit 0
         std::fs::set_permissions(&p, perms).unwrap();
         p
     };
-
-    #[cfg(not(unix))]
-    return;
 
     let cfg = AgyConfig {
         binary: script_path.to_string_lossy().into_owned(),
@@ -794,4 +945,124 @@ exit 0
     }
     assert!(stream_cid.is_some());
     assert!(collected.contains("turn=1"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_provider_preserves_stderr_error_on_early_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let p = dir.path().join("mock-agy-err.sh");
+    let script = r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  exit 0
+fi
+echo "custom auth error" >&2
+exit 1
+"#;
+    std::fs::write(&p, script).unwrap();
+    let mut perms = std::fs::metadata(&p).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&p, perms).unwrap();
+
+    let cfg = AgyConfig {
+        binary: p.to_string_lossy().into_owned(),
+        max_warm_workers: 1,
+        warm_worker_ttl_secs: 60,
+        ..AgyConfig::default()
+    };
+    let provider = AgyProvider::new(&cfg, 15, 1024 * 1024);
+
+    let err = provider
+        .complete(ProviderRequest {
+            prompt: "x".repeat(180 * 1024),
+            model: Some("gemini-helium".to_string()),
+            effort: None,
+            json_schema: None,
+            resume_conversation_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ProviderError::Remote(ref msg) if msg.contains("custom auth error")),
+        "expected ProviderError::Remote with stderr message, got: {err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_provider_stream_falls_back_from_dead_warm_worker_to_l2_resume() {
+    use futures::StreamExt;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let p = dir.path().join("mock-agy-one-turn.sh");
+    let script = r#"#!/bin/sh
+if [ "$1" = "models" ]; then
+  exit 0
+fi
+RESUME_ID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --resume) RESUME_ID="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+CID="${RESUME_ID:-cid-one-turn}"
+printf '{"event":"init","conversation_id":"%s","init":{"cwd":"."}}\n' "$CID"
+if IFS= read -r _line; then
+  printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"resumed=%s"}}\n' "${RESUME_ID:-none}"
+  printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"resumed=%s","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n' "$CID" "${RESUME_ID:-none}"
+fi
+# Wait briefly before exiting so Turn 1 parks this worker in the warm pool,
+# then close stdout on Turn 2 to force an L1 -> L2 fallback!
+if [ -z "$RESUME_ID" ]; then
+  IFS= read -r _second || true
+fi
+exit 0
+"#;
+    std::fs::write(&p, script).unwrap();
+    let mut perms = std::fs::metadata(&p).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&p, perms).unwrap();
+
+    let cfg = AgyConfig {
+        binary: p.to_string_lossy().into_owned(),
+        max_warm_workers: 2,
+        warm_worker_ttl_secs: 60,
+        ..AgyConfig::default()
+    };
+    let provider = AgyProvider::new(&cfg, 15, 1024 * 1024);
+
+    // Turn 1: parks warm worker with cid-one-turn (which exits on its 2nd read).
+    let resp1 = provider
+        .complete(ProviderRequest {
+            prompt: "turn 1".to_string(),
+            model: Some("gemini-helium".to_string()),
+            effort: None,
+            json_schema: None,
+            resume_conversation_id: None,
+        })
+        .await
+        .unwrap();
+    let cid = resp1.conversation_id.expect("expected cid");
+    assert_eq!(cid, "cid-one-turn");
+
+    // Turn 2 (streaming): L1 warm worker exits without answering -> must fall back to L2 --resume spawn!
+    let mut stream = provider
+        .stream(ProviderRequest {
+            prompt: "turn 2".to_string(),
+            model: Some("gemini-helium".to_string()),
+            effort: None,
+            json_schema: None,
+            resume_conversation_id: Some(cid.clone()),
+        })
+        .await
+        .unwrap();
+    let mut collected = String::new();
+    while let Some(ev) = stream.next().await {
+        if let StreamEvent::TextDelta(t) = ev.unwrap() {
+            collected.push_str(&t);
+        }
+    }
+    assert_eq!(collected, "resumed=cid-one-turn");
 }

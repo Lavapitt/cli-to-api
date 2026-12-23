@@ -70,9 +70,12 @@ impl SessionCache {
         hasher.finalize().into()
     }
 
-    /// Finds the longest cached prefix `messages[0..split]` (with `1 <= split < messages.len()`)
-    /// matching `(model, effort, schema_sig)`.
-    pub fn lookup_longest_prefix(
+    /// Finds and claims (removes) the longest cached prefix `messages[0..split]`
+    /// (with `1 <= split < messages.len()`) matching `(model, effort, schema_sig)`.
+    ///
+    /// Claiming on hit guarantees that an aborted or concurrent turn can never reuse
+    /// or corrupt a conversation whose remote state may already have diverged.
+    pub fn take_longest_prefix(
         &self,
         model: Option<&str>,
         effort: Option<&str>,
@@ -101,12 +104,11 @@ impl SessionCache {
                 schema_sig: *schema_sig,
                 messages_hash: prefix_hashes[split - 1],
             };
-            if let Some(entry) = map.get_mut(&key) {
-                entry.last_used = now;
+            if let Some(entry) = map.remove(&key) {
                 return Some(SessionHit {
-                    conversation_id: entry.conversation_id.clone(),
+                    conversation_id: entry.conversation_id,
                     split_index: split,
-                    prev_usage: entry.cumulative_usage.clone(),
+                    prev_usage: entry.cumulative_usage,
                 });
             }
         }
@@ -150,6 +152,9 @@ impl SessionCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         prune_expired(&mut map, now, self.ttl);
+        // Only the latest tip of a conversation may be resumed; evict stale prefixes
+        // so history edits or branches cleanly miss and fall back to stateless prompts.
+        map.retain(|_, v| v.conversation_id != conversation_id);
 
         if !map.contains_key(&key) && map.len() >= self.max_entries {
             if let Some(oldest_key) = map
@@ -186,6 +191,11 @@ impl SessionCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -291,7 +301,7 @@ mod tests {
             msg("user", "What's 2+2?"),
         ];
         let hit = cache
-            .lookup_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &turn2_req)
+            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &turn2_req)
             .expect("expected prefix hit");
         assert_eq!(hit.conversation_id, "conv-1");
         assert_eq!(hit.split_index, 2);
@@ -332,7 +342,7 @@ mod tests {
         turn4_req.push(msg("user", "Double check it"));
 
         let hit2 = cache
-            .lookup_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &turn4_req)
+            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &turn4_req)
             .expect("expected multi-message hit");
         assert_eq!(hit2.split_index, 4);
     }
@@ -367,13 +377,13 @@ mod tests {
             msg("user", "Next"),
         ];
         assert!(cache
-            .lookup_longest_prefix(Some("gemini-4-neon"), Some("low"), &sig1, &turn2)
+            .take_longest_prefix(Some("gemini-4-neon"), Some("low"), &sig1, &turn2)
             .is_none());
         assert!(cache
-            .lookup_longest_prefix(Some("gemini-helium"), Some("high"), &sig1, &turn2)
+            .take_longest_prefix(Some("gemini-helium"), Some("high"), &sig1, &turn2)
             .is_none());
         assert!(cache
-            .lookup_longest_prefix(Some("gemini-helium"), Some("low"), &sig2, &turn2)
+            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig2, &turn2)
             .is_none());
         let edited = vec![
             msg("user", "Hello (edited)"),
@@ -381,7 +391,88 @@ mod tests {
             msg("user", "Next"),
         ];
         assert!(cache
-            .lookup_longest_prefix(Some("gemini-helium"), Some("low"), &sig1, &edited)
+            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig1, &edited)
+            .is_none());
+    }
+
+    #[test]
+    fn advancing_conversation_evicts_earlier_prefixes_for_branches() {
+        let cache = SessionCache::new(8, Duration::from_secs(60));
+        let sig = SessionCache::hash_schema_context(None, None);
+
+        let turn1 = vec![msg("user", "U1"), msg("assistant", "A1")];
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn1,
+            "conv-1".to_string(),
+            ProviderUsage::default(),
+        );
+
+        let turn2 = vec![
+            msg("user", "U1"),
+            msg("assistant", "A1"),
+            msg("user", "U2"),
+            msg("assistant", "A2"),
+        ];
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn2,
+            "conv-1".to_string(),
+            ProviderUsage::default(),
+        );
+        assert_eq!(cache.len(), 1);
+
+        // Editing U2 branches from [U1, A1], which must miss instead of resuming conv-1.
+        let branched = vec![
+            msg("user", "U1"),
+            msg("assistant", "A1"),
+            msg("user", "U2 edited"),
+        ];
+        assert!(cache
+            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &branched)
+            .is_none());
+
+        // Advancing the linear conversation still hits the latest tip.
+        let linear = vec![
+            msg("user", "U1"),
+            msg("assistant", "A1"),
+            msg("user", "U2"),
+            msg("assistant", "A2"),
+            msg("user", "U3"),
+        ];
+        let hit = cache
+            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &linear)
+            .expect("expected tip hit");
+        assert_eq!(hit.conversation_id, "conv-1");
+        assert_eq!(hit.split_index, 4);
+    }
+
+    #[test]
+    fn claim_on_hit_prevents_reuse_before_store() {
+        let cache = SessionCache::new(8, Duration::from_secs(60));
+        let sig = SessionCache::hash_schema_context(None, None);
+
+        let turn1 = vec![msg("user", "U1"), msg("assistant", "A1")];
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn1,
+            "conv-1".to_string(),
+            ProviderUsage::default(),
+        );
+
+        let req = vec![msg("user", "U1"), msg("assistant", "A1"), msg("user", "U2")];
+        assert!(cache
+            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &req)
+            .is_some());
+        // Second lookup before store (concurrent request or aborted turn) must miss.
+        assert!(cache
+            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &req)
             .is_none());
     }
 

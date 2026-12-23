@@ -4,11 +4,9 @@ use cli_to_api::limits::Guardrails;
 use cli_to_api::provider::agy::AgyProvider;
 use cli_to_api::provider::CliProvider;
 use cli_to_api::server::{build_router, AppState};
-use cli_to_api::session_cache::SessionCache;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
@@ -177,38 +175,23 @@ async fn run(cli: Cli) -> Result<(), String> {
                 cfg.limits.max_output_bytes,
             ));
 
-            let session_cache = if cfg.agy.session_cache_enabled
-                && cfg.agy.session_cache_max_entries > 0
-                && cfg.agy.session_cache_ttl_secs > 0
-            {
-                Some(Arc::new(SessionCache::new(
-                    cfg.agy.session_cache_max_entries,
-                    Duration::from_secs(cfg.agy.session_cache_ttl_secs),
-                )))
-            } else {
-                None
-            };
+            let max_warm_workers = cfg.agy.max_warm_workers;
+            let state = Arc::new(AppState::from_config(cfg, guardrails, provider));
 
             info!(
-                host = %cfg.server.host,
-                port = cfg.server.port,
-                max_concurrent = cfg.limits.max_concurrent,
-                rpm = cfg.limits.requests_per_minute,
-                rph = cfg.limits.requests_per_hour,
-                rpd = cfg.limits.requests_per_day,
-                timeout_secs = cfg.limits.request_timeout_secs,
-                auth_enabled = cfg.server.api_key.is_some(),
-                session_cache_enabled = session_cache.is_some(),
-                max_warm_workers = cfg.agy.max_warm_workers,
+                host = %state.config.server.host,
+                port = state.config.server.port,
+                max_concurrent = state.config.limits.max_concurrent,
+                rpm = state.config.limits.requests_per_minute,
+                rph = state.config.limits.requests_per_hour,
+                rpd = state.config.limits.requests_per_day,
+                timeout_secs = state.config.limits.request_timeout_secs,
+                auth_enabled = state.config.server.api_key.is_some(),
+                session_cache_enabled = state.session_cache.is_some(),
+                max_warm_workers,
                 "starting cli-to-api"
             );
 
-            let state = Arc::new(AppState {
-                config: cfg,
-                guardrails,
-                provider,
-                session_cache,
-            });
             let router = build_router(state);
 
             let listener = tokio::net::TcpListener::bind(addr)

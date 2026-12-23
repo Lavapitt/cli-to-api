@@ -102,6 +102,7 @@ struct WarmWorker {
     stdin: Option<ChildStdin>,
     stdout_lines: tokio::io::Lines<BufReader<ChildStdout>>,
     stderr_buf: Arc<Mutex<String>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
     last_used: Instant,
 }
 
@@ -110,13 +111,31 @@ impl WarmWorker {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn stderr_snapshot(&self) -> String {
+    async fn flush_stderr_and_snapshot(&mut self) -> String {
+        if let Some(task) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+        }
         self.stderr_buf
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .trim()
             .to_string()
     }
+}
+
+enum PrimeOutcome {
+    Completed(Vec<StreamEvent>),
+    Streaming(Box<PrimedStream>),
+}
+
+struct PrimedStream {
+    worker: WarmWorker,
+    write_handle: tokio::task::JoinHandle<Result<ChildStdin, std::io::Error>>,
+    buffered: Vec<StreamEvent>,
+    total_bytes: usize,
+    emitted_cid: bool,
+    saw_text_delta: bool,
+    deadline: tokio::time::Instant,
 }
 
 struct WarmWorkerPool {
@@ -127,11 +146,7 @@ struct WarmWorkerPool {
 
 impl std::fmt::Debug for WarmWorkerPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = self
-            .workers
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or(0);
+        let count = self.workers.lock().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("WarmWorkerPool")
             .field("max_workers", &self.max_workers)
             .field("ttl", &self.ttl)
@@ -182,11 +197,7 @@ impl WarmWorkerPool {
         guard.retain_mut(|w| now.saturating_duration_since(w.last_used) < self.ttl && w.is_alive());
     }
 
-    fn take_matching(
-        &self,
-        conversation_id: &str,
-        sig: &WorkerConfigSig,
-    ) -> Option<WarmWorker> {
+    fn take_matching(&self, conversation_id: &str, sig: &WorkerConfigSig) -> Option<WarmWorker> {
         if !self.enabled() {
             return None;
         }
@@ -411,7 +422,7 @@ impl AgyProvider {
 
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let stderr_buf_clone = stderr_buf.clone();
-        tokio::spawn(async move {
+        let stderr_task = tokio::spawn(async move {
             drain_stderr(stderr, stderr_buf_clone, STDERR_CAP_BYTES).await;
         });
 
@@ -422,6 +433,7 @@ impl AgyProvider {
             stdin: Some(stdin),
             stdout_lines: BufReader::new(stdout).lines(),
             stderr_buf,
+            stderr_task: Some(stderr_task),
             last_used: Instant::now(),
         })
     }
@@ -447,6 +459,7 @@ impl AgyProvider {
         let timeout_secs = self.timeout_secs;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         let mut total_bytes = 0usize;
+        let mut fallback_text = String::new();
 
         let turn_res: Result<ProviderResponse, ProviderError> = loop {
             let next_line =
@@ -455,15 +468,15 @@ impl AgyProvider {
                 Err(_) => break Err(ProviderError::Timeout { timeout_secs }),
                 Ok(Err(e)) => break Err(ProviderError::Io(e)),
                 Ok(Ok(None)) => {
-                    let stderr_msg = worker.stderr_snapshot();
-                    let status_msg = match worker.child.wait().await {
-                        Ok(st) => format!("agy exited with status {st}"),
-                        Err(e) => format!("agy process wait error: {e}"),
-                    };
+                    let status_res = worker.child.wait().await;
+                    let stderr_msg = worker.flush_stderr_and_snapshot().await;
                     let msg = if !stderr_msg.is_empty() {
                         stderr_msg
                     } else {
-                        status_msg
+                        match status_res {
+                            Ok(st) => format!("agy exited with status {st}"),
+                            Err(e) => format!("agy process wait error: {e}"),
+                        }
                     };
                     break Err(ProviderError::Remote(msg));
                 }
@@ -480,69 +493,251 @@ impl AgyProvider {
                 continue;
             }
 
-            let env: AgyStreamEnvelope = serde_json::from_str(trimmed).map_err(|e| {
-                ProviderError::Parse(format!("invalid NDJSON line from agy: {e}; raw: {trimmed}"))
-            })?;
+            let env: AgyStreamEnvelope = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    break Err(ProviderError::Parse(format!(
+                        "invalid NDJSON line from agy: {e}; raw: {trimmed}"
+                    )));
+                }
+            };
 
             if let Some(cid) = env.conversation_id.filter(|s| !s.is_empty()) {
                 worker.conversation_id = cid;
             }
 
-            if env.event.as_deref() == Some("result") {
-                let res = env.result.ok_or_else(|| {
-                    ProviderError::Parse("agy result event missing result payload".to_string())
-                })?;
-                if let Some(status) = res.status.as_deref() {
-                    if !status.eq_ignore_ascii_case("SUCCESS") {
-                        let msg = res
-                            .error
-                            .unwrap_or_else(|| format!("agy finished with status {status}"));
-                        break Err(ProviderError::Remote(msg));
+            match env.event.as_deref() {
+                Some("step_update") => {
+                    if let Some(step) = env.step_update {
+                        if step.step_type.as_deref() == Some("agent_response") {
+                            if let Some(delta) = step.text_delta {
+                                if !delta.is_empty() {
+                                    fallback_text.push_str(&delta);
+                                }
+                            }
+                        }
                     }
                 }
-                let cid = res
-                    .conversation_id
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
+                Some("result") => {
+                    let Some(res) = env.result else {
+                        break Err(ProviderError::Parse(
+                            "agy result event missing result payload".to_string(),
+                        ));
+                    };
+                    if let Some(status) = res.status.as_deref() {
+                        if !status.eq_ignore_ascii_case("SUCCESS") {
+                            let msg = res
+                                .error
+                                .unwrap_or_else(|| format!("agy finished with status {status}"));
+                            break Err(ProviderError::Remote(msg));
+                        }
+                    }
+                    let cid = res.conversation_id.filter(|s| !s.is_empty()).or_else(|| {
                         if worker.conversation_id.is_empty() {
                             None
                         } else {
                             Some(worker.conversation_id.clone())
                         }
                     });
-                if let Some(ref c) = cid {
-                    worker.conversation_id = c.clone();
+                    if let Some(ref c) = cid {
+                        worker.conversation_id = c.clone();
+                    }
+                    let text = match res.response {
+                        Some(s) if !s.is_empty() => s,
+                        _ => fallback_text,
+                    };
+                    let usage = res.usage.map(Into::into).unwrap_or_default();
+                    break Ok(ProviderResponse {
+                        text,
+                        structured_output: res.structured_output,
+                        usage,
+                        conversation_id: cid,
+                    });
                 }
-                let text = res.response.unwrap_or_default();
-                let usage = res.usage.map(Into::into).unwrap_or_default();
-                break Ok(ProviderResponse {
-                    text,
-                    structured_output: res.structured_output,
-                    usage,
-                    conversation_id: cid,
-                });
+                _ => {}
             }
         };
 
-        match tokio::time::timeout(Duration::from_secs(5), write_handle).await {
-            Ok(Ok(Ok(recovered_stdin))) => {
-                worker.stdin = Some(recovered_stdin);
-            }
-            Ok(Ok(Err(io_err))) => {
-                if turn_res.is_ok() {
-                    worker.stdin = None;
-                } else {
-                    return Err(ProviderError::Io(io_err));
+        match turn_res {
+            Ok(resp) => {
+                match tokio::time::timeout(Duration::from_secs(5), write_handle).await {
+                    Ok(Ok(Ok(recovered_stdin))) => {
+                        worker.stdin = Some(recovered_stdin);
+                    }
+                    _ => {
+                        worker.stdin = None;
+                    }
                 }
+                Ok((resp, worker))
             }
-            _ => {
-                worker.stdin = None;
+            Err(e) => {
+                // Never overwrite the real CLI/stderr error with a stdin BrokenPipe error.
+                write_handle.abort();
+                let _ = worker.child.kill().await;
+                Err(e)
             }
         }
+    }
 
-        match turn_res {
-            Ok(resp) => Ok((resp, worker)),
-            Err(e) => Err(e),
+    async fn prime_warm_stream_worker(
+        &self,
+        mut worker: WarmWorker,
+        payload: String,
+    ) -> Result<PrimeOutcome, ProviderError> {
+        let Some(mut stdin) = worker.stdin.take() else {
+            return Err(ProviderError::Remote(
+                "warm worker missing stdin".to_string(),
+            ));
+        };
+
+        let write_handle = tokio::spawn(async move {
+            stdin.write_all(payload.as_bytes()).await?;
+            stdin.flush().await?;
+            Ok::<ChildStdin, std::io::Error>(stdin)
+        });
+
+        let mut buffered = Vec::new();
+        let mut emitted_cid = false;
+        if !worker.conversation_id.is_empty() {
+            emitted_cid = true;
+            buffered.push(StreamEvent::ConversationId(worker.conversation_id.clone()));
+        }
+
+        let max_bytes = self.max_output_bytes;
+        let timeout_secs = self.timeout_secs;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let mut total_bytes = 0usize;
+        let mut saw_text_delta = false;
+
+        loop {
+            let next_line =
+                tokio::time::timeout_at(deadline, worker.stdout_lines.next_line()).await;
+            let line = match next_line {
+                Err(_) => {
+                    write_handle.abort();
+                    let _ = worker.child.kill().await;
+                    return Err(ProviderError::Timeout { timeout_secs });
+                }
+                Ok(Err(e)) => {
+                    write_handle.abort();
+                    let _ = worker.child.kill().await;
+                    return Err(ProviderError::Io(e));
+                }
+                Ok(Ok(None)) => {
+                    write_handle.abort();
+                    let status_res = worker.child.wait().await;
+                    let stderr_msg = worker.flush_stderr_and_snapshot().await;
+                    let msg = if !stderr_msg.is_empty() {
+                        stderr_msg
+                    } else {
+                        match status_res {
+                            Ok(st) => {
+                                format!("warm agy worker exited with status {st} before response")
+                            }
+                            Err(e) => format!("agy process wait error: {e}"),
+                        }
+                    };
+                    return Err(ProviderError::Remote(msg));
+                }
+                Ok(Ok(Some(l))) => l,
+            };
+
+            total_bytes = total_bytes.saturating_add(line.len());
+            if total_bytes > max_bytes {
+                write_handle.abort();
+                let _ = worker.child.kill().await;
+                return Err(ProviderError::OutputTooLarge { max_bytes });
+            }
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let env: AgyStreamEnvelope = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_handle.abort();
+                    let _ = worker.child.kill().await;
+                    return Err(ProviderError::Parse(format!(
+                        "invalid NDJSON line from agy: {e}"
+                    )));
+                }
+            };
+
+            if let Some(cid) = env.conversation_id.filter(|s| !s.is_empty()) {
+                worker.conversation_id = cid.clone();
+                if !emitted_cid {
+                    emitted_cid = true;
+                    buffered.push(StreamEvent::ConversationId(cid));
+                }
+            }
+
+            match env.event.as_deref() {
+                Some("step_update") => {
+                    if let Some(step) = env.step_update {
+                        if step.step_type.as_deref() == Some("agent_response") {
+                            if let Some(delta) = step.text_delta {
+                                if !delta.is_empty() {
+                                    saw_text_delta = true;
+                                    buffered.push(StreamEvent::TextDelta(delta));
+                                }
+                            }
+                            if let Some(usage) = step.usage {
+                                buffered.push(StreamEvent::Usage(usage.into()));
+                            }
+                            if saw_text_delta {
+                                return Ok(PrimeOutcome::Streaming(Box::new(PrimedStream {
+                                    worker,
+                                    write_handle,
+                                    buffered,
+                                    total_bytes,
+                                    emitted_cid,
+                                    saw_text_delta,
+                                    deadline,
+                                })));
+                            }
+                        }
+                    }
+                }
+                Some("result") => {
+                    if let Some(res) = env.result {
+                        if let Some(status) = res.status.as_deref() {
+                            if !status.eq_ignore_ascii_case("SUCCESS") {
+                                write_handle.abort();
+                                let _ = worker.child.kill().await;
+                                let msg = res.error.unwrap_or_else(|| {
+                                    format!("agy finished with status {status}")
+                                });
+                                return Err(ProviderError::Remote(msg));
+                            }
+                        }
+                        if let Some(cid) = res.conversation_id.filter(|s| !s.is_empty()) {
+                            worker.conversation_id = cid.clone();
+                            if !emitted_cid {
+                                buffered.push(StreamEvent::ConversationId(cid));
+                            }
+                        }
+                        if !saw_text_delta {
+                            if let Some(resp_text) = res.response.filter(|s| !s.is_empty()) {
+                                buffered.push(StreamEvent::TextDelta(resp_text));
+                            }
+                        }
+                        if let Some(usage) = res.usage {
+                            buffered.push(StreamEvent::Usage(usage.into()));
+                        }
+                    }
+                    if let Ok(Ok(Ok(recovered_stdin))) =
+                        tokio::time::timeout(Duration::from_secs(5), write_handle).await
+                    {
+                        worker.stdin = Some(recovered_stdin);
+                        self.warm_pool.park(worker);
+                    }
+                    buffered.push(StreamEvent::Done);
+                    return Ok(PrimeOutcome::Completed(buffered));
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -572,9 +767,7 @@ async fn drain_stderr<R: tokio::io::AsyncRead + Unpin>(
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let text = String::from_utf8_lossy(&chunk[..n]);
-                let mut guard = buf
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut guard = buf.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if guard.len() < cap_bytes {
                     let remaining = cap_bytes - guard.len();
                     if text.len() <= remaining {
@@ -1070,21 +1263,56 @@ impl CliProvider for AgyProvider {
             schema_hash,
         };
 
-        let worker = if let Some(ref cid) = req.resume_conversation_id {
-            if let Some(warm) = self.warm_pool.take_matching(cid, &sig) {
-                debug!(conversation_id = %cid, "reusing warm agy worker for stream (L1 hit)");
-                warm
-            } else {
-                self.spawn_worker(&ws, sig, schema_path.as_deref(), Some(cid.as_str()))?
-            }
-        } else {
-            self.spawn_worker(&ws, sig, schema_path.as_deref(), None)?
-        };
-
         let payload = encode_stream_json_user_turn(&req.prompt)?;
         let max_bytes = self.max_output_bytes;
         let timeout_secs = self.timeout_secs;
         let warm_pool = self.warm_pool.clone();
+
+        if let Some(ref cid) = req.resume_conversation_id {
+            if let Some(warm) = self.warm_pool.take_matching(cid, &sig) {
+                debug!(conversation_id = %cid, "reusing warm agy worker for stream (L1 hit)");
+                match self.prime_warm_stream_worker(warm, payload.clone()).await {
+                    Ok(PrimeOutcome::Completed(buffered)) => {
+                        let s = async_stream::stream! {
+                            let _ws = ws;
+                            for ev in buffered {
+                                yield Ok(ev);
+                            }
+                        };
+                        return Ok(Box::pin(s));
+                    }
+                    Ok(PrimeOutcome::Streaming(primed)) => {
+                        return Ok(stream_from_worker(
+                            ws,
+                            warm_pool,
+                            max_bytes,
+                            timeout_secs,
+                            primed.worker,
+                            primed.write_handle,
+                            primed.buffered,
+                            primed.total_bytes,
+                            primed.emitted_cid,
+                            primed.saw_text_delta,
+                            primed.deadline,
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(
+                            conversation_id = %cid,
+                            error = %err,
+                            "warm agy worker stream failed; falling back to fresh --resume spawn (L2)"
+                        );
+                    }
+                }
+            }
+        }
+
+        let worker = self.spawn_worker(
+            &ws,
+            sig,
+            schema_path.as_deref(),
+            req.resume_conversation_id.as_deref(),
+        )?;
 
         let s = async_stream::stream! {
             let _ws = ws;
@@ -1101,136 +1329,231 @@ impl CliProvider for AgyProvider {
                 Ok::<ChildStdin, std::io::Error>(stdin)
             });
 
+            let mut buffered = Vec::new();
+            let mut emitted_cid = false;
             if !worker.conversation_id.is_empty() {
-                yield Ok(StreamEvent::ConversationId(worker.conversation_id.clone()));
+                emitted_cid = true;
+                buffered.push(StreamEvent::ConversationId(worker.conversation_id.clone()));
             }
 
-            let mut total_bytes = 0usize;
-            let mut emitted_cid = !worker.conversation_id.is_empty();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-
-            loop {
-                let next_line = tokio::time::timeout_at(deadline, worker.stdout_lines.next_line()).await;
-                let line = match next_line {
-                    Err(_) => {
-                        let _ = worker.child.kill().await;
-                        yield Err(ProviderError::Timeout { timeout_secs });
-                        return;
-                    }
-                    Ok(Err(e)) => {
-                        let _ = worker.child.kill().await;
-                        yield Err(ProviderError::Io(e));
-                        return;
-                    }
-                    Ok(Ok(None)) => {
-                        let stderr_msg = worker.stderr_snapshot();
-                        let status = worker.child.wait().await;
-                        match status {
-                            Ok(st) if st.success() => {
-                                yield Ok(StreamEvent::Done);
-                                return;
-                            }
-                            Ok(st) => {
-                                let msg = if !stderr_msg.is_empty() {
-                                    stderr_msg
-                                } else {
-                                    format!("agy exited with status {st}")
-                                };
-                                yield Err(ProviderError::Remote(msg));
-                                return;
-                            }
-                            Err(e) => {
-                                yield Err(ProviderError::Io(e));
-                                return;
-                            }
-                        }
-                    }
-                    Ok(Ok(Some(l))) => l,
-                };
-
-                total_bytes = total_bytes.saturating_add(line.len());
-                if total_bytes > max_bytes {
-                    let _ = worker.child.kill().await;
-                    yield Err(ProviderError::OutputTooLarge { max_bytes });
-                    return;
-                }
-
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                let env: AgyStreamEnvelope = match serde_json::from_str(trimmed) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = worker.child.kill().await;
-                        yield Err(ProviderError::Parse(format!("invalid NDJSON line from agy: {e}")));
-                        return;
-                    }
-                };
-
-                if let Some(cid) = env.conversation_id.filter(|s| !s.is_empty()) {
-                    worker.conversation_id = cid.clone();
-                    if !emitted_cid {
-                        emitted_cid = true;
-                        yield Ok(StreamEvent::ConversationId(cid));
-                    }
-                }
-
-                match env.event.as_deref() {
-                    Some("step_update") => {
-                        if let Some(step) = env.step_update {
-                            if step.step_type.as_deref() == Some("agent_response") {
-                                if let Some(delta) = step.text_delta {
-                                    if !delta.is_empty() {
-                                        yield Ok(StreamEvent::TextDelta(delta));
-                                    }
-                                }
-                                if let Some(usage) = step.usage {
-                                    yield Ok(StreamEvent::Usage(usage.into()));
-                                }
-                            }
-                        }
-                    }
-                    Some("result") => {
-                        if let Some(res) = env.result {
-                            if let Some(status) = res.status.as_deref() {
-                                if !status.eq_ignore_ascii_case("SUCCESS") {
-                                    let _ = worker.child.kill().await;
-                                    let msg = res
-                                        .error
-                                        .unwrap_or_else(|| format!("agy finished with status {status}"));
-                                    yield Err(ProviderError::Remote(msg));
-                                    return;
-                                }
-                            }
-                            if let Some(cid) = res.conversation_id.filter(|s| !s.is_empty()) {
-                                worker.conversation_id = cid.clone();
-                                if !emitted_cid {
-                                    yield Ok(StreamEvent::ConversationId(cid));
-                                }
-                            }
-                            if let Some(usage) = res.usage {
-                                yield Ok(StreamEvent::Usage(usage.into()));
-                            }
-                        }
-
-                        if let Ok(Ok(Ok(recovered_stdin))) =
-                            tokio::time::timeout(Duration::from_secs(5), write_handle).await
-                        {
-                            worker.stdin = Some(recovered_stdin);
-                            warm_pool.park(worker);
-                        }
-                        yield Ok(StreamEvent::Done);
-                        return;
-                    }
-                    _ => {}
-                }
+            let mut inner = drive_worker_stream(
+                warm_pool,
+                max_bytes,
+                timeout_secs,
+                worker,
+                write_handle,
+                buffered,
+                0,
+                emitted_cid,
+                false,
+                deadline,
+            );
+            while let Some(item) = futures::StreamExt::next(&mut inner).await {
+                yield item;
             }
         };
 
         Ok(Box::pin(s))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_from_worker(
+    ws: Arc<IsolatedWorkspace>,
+    warm_pool: Arc<WarmWorkerPool>,
+    max_bytes: usize,
+    timeout_secs: u64,
+    worker: WarmWorker,
+    write_handle: tokio::task::JoinHandle<Result<ChildStdin, std::io::Error>>,
+    buffered: Vec<StreamEvent>,
+    total_bytes: usize,
+    emitted_cid: bool,
+    saw_text_delta: bool,
+    deadline: tokio::time::Instant,
+) -> BoxStream<'static, Result<StreamEvent, ProviderError>> {
+    let s = async_stream::stream! {
+        let _ws = ws;
+        let mut inner = drive_worker_stream(
+            warm_pool,
+            max_bytes,
+            timeout_secs,
+            worker,
+            write_handle,
+            buffered,
+            total_bytes,
+            emitted_cid,
+            saw_text_delta,
+            deadline,
+        );
+        while let Some(item) = futures::StreamExt::next(&mut inner).await {
+            yield item;
+        }
+    };
+    Box::pin(s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_worker_stream(
+    warm_pool: Arc<WarmWorkerPool>,
+    max_bytes: usize,
+    timeout_secs: u64,
+    mut worker: WarmWorker,
+    write_handle: tokio::task::JoinHandle<Result<ChildStdin, std::io::Error>>,
+    buffered: Vec<StreamEvent>,
+    mut total_bytes: usize,
+    mut emitted_cid: bool,
+    mut saw_text_delta: bool,
+    deadline: tokio::time::Instant,
+) -> BoxStream<'static, Result<StreamEvent, ProviderError>> {
+    let s = async_stream::stream! {
+        for ev in buffered {
+            yield Ok(ev);
+        }
+
+        loop {
+            let next_line = tokio::time::timeout_at(deadline, worker.stdout_lines.next_line()).await;
+            let line = match next_line {
+                Err(_) => {
+                    write_handle.abort();
+                    let _ = worker.child.kill().await;
+                    yield Err(ProviderError::Timeout { timeout_secs });
+                    return;
+                }
+                Ok(Err(e)) => {
+                    write_handle.abort();
+                    let _ = worker.child.kill().await;
+                    yield Err(ProviderError::Io(e));
+                    return;
+                }
+                Ok(Ok(None)) => {
+                    let status = worker.child.wait().await;
+                    let stderr_msg = worker.flush_stderr_and_snapshot().await;
+                    match status {
+                        Ok(st) if st.success() => {
+                            if !saw_text_delta {
+                                if let Ok(Ok(Err(io_err))) =
+                                    tokio::time::timeout(Duration::from_secs(1), write_handle).await
+                                {
+                                    yield Err(ProviderError::Io(io_err));
+                                    return;
+                                }
+                            } else {
+                                write_handle.abort();
+                            }
+                            yield Ok(StreamEvent::Done);
+                            return;
+                        }
+                        Ok(st) => {
+                            write_handle.abort();
+                            let msg = if !stderr_msg.is_empty() {
+                                stderr_msg
+                            } else {
+                                format!("agy exited with status {st}")
+                            };
+                            yield Err(ProviderError::Remote(msg));
+                            return;
+                        }
+                        Err(e) => {
+                            write_handle.abort();
+                            yield Err(ProviderError::Io(e));
+                            return;
+                        }
+                    }
+                }
+                Ok(Ok(Some(l))) => l,
+            };
+
+            total_bytes = total_bytes.saturating_add(line.len());
+            if total_bytes > max_bytes {
+                write_handle.abort();
+                let _ = worker.child.kill().await;
+                yield Err(ProviderError::OutputTooLarge { max_bytes });
+                return;
+            }
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let env: AgyStreamEnvelope = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_handle.abort();
+                    let _ = worker.child.kill().await;
+                    yield Err(ProviderError::Parse(format!("invalid NDJSON line from agy: {e}")));
+                    return;
+                }
+            };
+
+            if let Some(cid) = env.conversation_id.filter(|s| !s.is_empty()) {
+                worker.conversation_id = cid.clone();
+                if !emitted_cid {
+                    emitted_cid = true;
+                    yield Ok(StreamEvent::ConversationId(cid));
+                }
+            }
+
+            match env.event.as_deref() {
+                Some("step_update") => {
+                    if let Some(step) = env.step_update {
+                        if step.step_type.as_deref() == Some("agent_response") {
+                            if let Some(delta) = step.text_delta {
+                                if !delta.is_empty() {
+                                    saw_text_delta = true;
+                                    yield Ok(StreamEvent::TextDelta(delta));
+                                }
+                            }
+                            if let Some(usage) = step.usage {
+                                yield Ok(StreamEvent::Usage(usage.into()));
+                            }
+                        }
+                    }
+                }
+                Some("result") => {
+                    if let Some(res) = env.result {
+                        if let Some(status) = res.status.as_deref() {
+                            if !status.eq_ignore_ascii_case("SUCCESS") {
+                                write_handle.abort();
+                                let _ = worker.child.kill().await;
+                                let msg = res
+                                    .error
+                                    .unwrap_or_else(|| format!("agy finished with status {status}"));
+                                yield Err(ProviderError::Remote(msg));
+                                return;
+                            }
+                        }
+                        if let Some(cid) = res.conversation_id.filter(|s| !s.is_empty()) {
+                            worker.conversation_id = cid.clone();
+                            if !emitted_cid {
+                                yield Ok(StreamEvent::ConversationId(cid));
+                            }
+                        }
+                        if !saw_text_delta {
+                            if let Some(resp_text) = res.response.filter(|s| !s.is_empty()) {
+                                yield Ok(StreamEvent::TextDelta(resp_text));
+                            }
+                        }
+                        if let Some(usage) = res.usage {
+                            yield Ok(StreamEvent::Usage(usage.into()));
+                        }
+                    }
+
+                    if let Ok(Ok(Ok(recovered_stdin))) =
+                        tokio::time::timeout(Duration::from_secs(5), write_handle).await
+                    {
+                        worker.stdin = Some(recovered_stdin);
+                        warm_pool.park(worker);
+                    }
+                    yield Ok(StreamEvent::Done);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    };
+    Box::pin(s)
 }
 
 #[cfg(test)]
@@ -1413,6 +1736,21 @@ future-model-ultra\tFuture (Ultra)
             (Some("gemini-pro-orchestrator".into()), None)
         );
 
+        // Preserves minimal, max, and ultra when the model supports them
+        assert_eq!(
+            resolve_model_and_effort(Some("future-model"), Some("minimal"), None, None, &catalog),
+            (Some("future-model".into()), Some("minimal".into()))
+        );
+        assert_eq!(
+            resolve_model_and_effort(Some("future-model"), Some("max"), None, None, &catalog),
+            (Some("future-model".into()), Some("max".into()))
+        );
+        assert_eq!(
+            resolve_model_and_effort(Some("future-model"), Some("ultra"), None, None, &catalog),
+            (Some("future-model".into()), Some("ultra".into()))
+        );
+
+        // Clamps minimal -> low and max/ultra -> nearest supported effort when unsupported
         assert_eq!(
             resolve_model_and_effort(Some("gemini-4-neon"), Some("minimal"), None, None, &catalog),
             (Some("gemini-4-neon".into()), Some("low".into()))
@@ -1422,15 +1760,25 @@ future-model-ultra\tFuture (Ultra)
             (Some("gemini-4-neon".into()), Some("xhigh".into()))
         );
         assert_eq!(
-            resolve_model_and_effort(
-                Some("gemini-4-carbon"),
-                Some("xhigh"),
-                None,
-                None,
-                &catalog
-            ),
+            resolve_model_and_effort(Some("gemini-4-neon"), Some("ultra"), None, None, &catalog),
+            (Some("gemini-4-neon".into()), Some("xhigh".into()))
+        );
+        assert_eq!(
+            resolve_model_and_effort(Some("gemini-4-carbon"), Some("xhigh"), None, None, &catalog),
             (Some("gemini-4-carbon".into()), Some("high".into()))
         );
+        assert_eq!(
+            resolve_model_and_effort(Some("gemini-4-carbon"), Some("ultra"), None, None, &catalog),
+            (Some("gemini-4-carbon".into()), Some("high".into()))
+        );
+
+        // Hermes effort aliases & native levels
+        assert_eq!(normalize_effort("min"), Some("minimal"));
+        assert_eq!(normalize_effort("minimal"), Some("minimal"));
+        assert_eq!(normalize_effort("med"), Some("medium"));
+        assert_eq!(normalize_effort("max"), Some("max"));
+        assert_eq!(normalize_effort("ultra"), Some("ultra"));
+        assert_eq!(normalize_effort("none"), None);
     }
 
     #[test]

@@ -173,16 +173,15 @@ fn compute_turn_usage(raw: &ProviderUsage, prev: Option<&ProviderUsage>) -> Prov
     let Some(p) = prev else {
         return raw.clone();
     };
-    let input = if raw.input_tokens > p.input_tokens {
-        raw.input_tokens - p.input_tokens
-    } else {
-        raw.input_tokens
-    };
-    let output = if raw.output_tokens > p.output_tokens {
-        raw.output_tokens - p.output_tokens
-    } else {
-        raw.output_tokens
-    };
+    let is_cumulative = raw.input_tokens >= p.input_tokens
+        && raw.output_tokens >= p.output_tokens
+        && raw.total_tokens >= p.total_tokens
+        && (p.input_tokens > 0 || p.output_tokens > 0);
+    if !is_cumulative {
+        return raw.clone();
+    }
+    let input = raw.input_tokens - p.input_tokens;
+    let output = raw.output_tokens - p.output_tokens;
     ProviderUsage {
         input_tokens: input,
         output_tokens: output,
@@ -229,6 +228,68 @@ async fn complete_with_resume_fallback(
             }
         }
     }
+}
+
+async fn open_stream_with_resume_fallback(
+    state: &AppState,
+    provider_req: ProviderRequest,
+    full_prompt: &str,
+) -> Result<
+    (
+        futures::stream::BoxStream<'static, Result<StreamEvent, ProviderError>>,
+        Vec<StreamEvent>,
+        bool,
+    ),
+    ProviderError,
+> {
+    let Some(cid) = provider_req.resume_conversation_id.clone() else {
+        let stream = state.provider.stream(provider_req).await?;
+        return Ok((stream, Vec::new(), false));
+    };
+
+    let fallback_reason: String = match state.provider.stream(provider_req.clone()).await {
+        Ok(mut stream) => {
+            let mut buffered = Vec::new();
+            loop {
+                match stream.next().await {
+                    Some(Ok(ev)) => {
+                        let ready = matches!(ev, StreamEvent::TextDelta(_) | StreamEvent::Done);
+                        buffered.push(ev);
+                        if ready {
+                            return Ok((stream, buffered, true));
+                        }
+                    }
+                    Some(Err(err)) => {
+                        break err.to_string();
+                    }
+                    None => {
+                        break "resumed stream ended before yielding any output".to_string();
+                    }
+                }
+            }
+        }
+        Err(err) => err.to_string(),
+    };
+
+    warn!(
+        conversation_id = %cid,
+        error = %fallback_reason,
+        "resumed stream failed; invalidating cache and retrying with full stateless prompt"
+    );
+    if let Some(cache) = &state.session_cache {
+        cache.invalidate_conversation(&cid);
+    }
+    state.provider.evict_session(&cid).await;
+
+    let retry_req = ProviderRequest {
+        prompt: full_prompt.to_string(),
+        model: provider_req.model,
+        effort: provider_req.effort,
+        json_schema: provider_req.json_schema,
+        resume_conversation_id: None,
+    };
+    let stream = state.provider.stream(retry_req).await?;
+    Ok((stream, Vec::new(), false))
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -346,7 +407,7 @@ async fn chat_completions_handler(
     );
 
     let cache_hit = state.session_cache.as_ref().and_then(|cache| {
-        cache.lookup_longest_prefix(
+        cache.take_longest_prefix(
             Some(model_name.as_str()),
             effort_key.as_deref(),
             &schema_sig,
@@ -539,39 +600,15 @@ async fn chat_completions_handler(
         .into_response();
     }
 
-    let resumed_cid = provider_req.resume_conversation_id.clone();
-    let (mut provider_stream, used_resume) = match state.provider.stream(provider_req.clone()).await
-    {
-        Ok(s) => (s, resumed_cid.is_some()),
-        Err(err) => {
-            if let Some(cid) = resumed_cid {
-                warn!(
-                    conversation_id = %cid,
-                    error = %err,
-                    "resumed stream failed on open; retrying with full stateless prompt"
-                );
-                if let Some(cache) = &state.session_cache {
-                    cache.invalidate_conversation(&cid);
-                }
-                state.provider.evict_session(&cid).await;
-                let retry_req = ProviderRequest {
-                    prompt: full_prompt,
-                    model: provider_req.model,
-                    effort: provider_req.effort,
-                    json_schema: provider_req.json_schema,
-                    resume_conversation_id: None,
-                };
-                match state.provider.stream(retry_req).await {
-                    Ok(s) => (s, false),
-                    Err(retry_err) => return map_provider_error(retry_err),
-                }
-            } else {
-                return map_provider_error(err);
-            }
-        }
-    };
+    let resumed_cid_for_stream = provider_req.resume_conversation_id.clone();
+    let (mut provider_stream, buffered_events, used_resume) =
+        match open_stream_with_resume_fallback(&state, provider_req, &full_prompt).await {
+            Ok(res) => res,
+            Err(err) => return map_provider_error(err),
+        };
 
     let session_cache = state.session_cache.clone();
+    let provider_for_stream = state.provider.clone();
     let req_messages = req.messages;
     let cache_model = model_name.clone();
     let cache_effort = effort_key;
@@ -602,7 +639,44 @@ async fn chat_completions_handler(
             usage: None,
         }));
 
-        while let Some(item) = provider_stream.next().await {
+        for ev in buffered_events {
+            match ev {
+                StreamEvent::ConversationId(cid) => {
+                    captured_cid = Some(cid);
+                }
+                StreamEvent::TextDelta(text) => {
+                    accumulated_text.push_str(&text);
+                    yield Ok(sse_json(&ChatCompletionChunk {
+                        id: completion_id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model_name.clone(),
+                        choices: vec![ChunkChoice {
+                            index: 0,
+                            delta: ChunkDelta {
+                                role: None,
+                                content: Some(text),
+                                tool_calls: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    }));
+                }
+                StreamEvent::Usage(u) => {
+                    last_raw_usage = Some(u);
+                }
+                StreamEvent::Done => {
+                    completed_cleanly = true;
+                    break;
+                }
+            }
+        }
+
+        while !completed_cleanly {
+            let Some(item) = provider_stream.next().await else {
+                break;
+            };
             match item {
                 Ok(StreamEvent::ConversationId(cid)) => {
                     captured_cid = Some(cid);
@@ -634,6 +708,15 @@ async fn chat_completions_handler(
                     break;
                 }
                 Err(err) => {
+                    if let Some(cid) = captured_cid
+                        .as_deref()
+                        .or(resumed_cid_for_stream.as_deref())
+                    {
+                        if let Some(cache) = &session_cache {
+                            cache.invalidate_conversation(cid);
+                        }
+                        provider_for_stream.evict_session(cid).await;
+                    }
                     let err_payload = OpenAiErrorResponse::new(err.to_string(), "server_error", None);
                     yield Ok(sse_json(&err_payload));
                     yield Ok(Event::default().data("[DONE]"));
@@ -808,4 +891,44 @@ fn tool_turn_sse(
     };
 
     Sse::new(s).keep_alive(KeepAlive::default()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_turn_usage_for_first_cumulative_equal_and_reset() {
+        let first = ProviderUsage {
+            input_tokens: 100,
+            output_tokens: 25,
+            total_tokens: 125,
+        };
+        assert_eq!(compute_turn_usage(&first, None).total_tokens, 125);
+
+        let increased = ProviderUsage {
+            input_tokens: 140,
+            output_tokens: 55,
+            total_tokens: 195,
+        };
+        let delta = compute_turn_usage(&increased, Some(&first));
+        assert_eq!(delta.input_tokens, 40);
+        assert_eq!(delta.output_tokens, 30);
+        assert_eq!(delta.total_tokens, 70);
+
+        let equal = compute_turn_usage(&first, Some(&first));
+        assert_eq!(equal.input_tokens, 0);
+        assert_eq!(equal.output_tokens, 0);
+        assert_eq!(equal.total_tokens, 0);
+
+        let reset = ProviderUsage {
+            input_tokens: 30,
+            output_tokens: 10,
+            total_tokens: 40,
+        };
+        let non_mono = compute_turn_usage(&reset, Some(&first));
+        assert_eq!(non_mono.input_tokens, 30);
+        assert_eq!(non_mono.output_tokens, 10);
+        assert_eq!(non_mono.total_tokens, 40);
+    }
 }

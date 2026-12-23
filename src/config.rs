@@ -12,7 +12,9 @@ pub const HARD_MAX_TIMEOUT_SECS: u64 = 900;
 pub const HARD_MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 pub const HARD_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const HARD_MAX_SESSION_CACHE_ENTRIES: usize = 128;
+pub const HARD_MAX_SESSION_CACHE_TTL_SECS: u64 = 86_400;
 pub const HARD_MAX_WARM_WORKERS: usize = 4;
+pub const HARD_MAX_WARM_WORKER_TTL_SECS: u64 = 3_600;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -202,9 +204,19 @@ impl Config {
                 "agy.session_cache_max_entries must be between 1 and {HARD_MAX_SESSION_CACHE_ENTRIES}"
             )));
         }
+        if self.agy.session_cache_ttl_secs > HARD_MAX_SESSION_CACHE_TTL_SECS {
+            return Err(ConfigError::Validation(format!(
+                "agy.session_cache_ttl_secs must be between 0 and {HARD_MAX_SESSION_CACHE_TTL_SECS}"
+            )));
+        }
         if self.agy.max_warm_workers > HARD_MAX_WARM_WORKERS {
             return Err(ConfigError::Validation(format!(
                 "agy.max_warm_workers must be between 0 and {HARD_MAX_WARM_WORKERS}"
+            )));
+        }
+        if self.agy.warm_worker_ttl_secs > HARD_MAX_WARM_WORKER_TTL_SECS {
+            return Err(ConfigError::Validation(format!(
+                "agy.warm_worker_ttl_secs must be between 0 and {HARD_MAX_WARM_WORKER_TTL_SECS}"
             )));
         }
 
@@ -241,10 +253,10 @@ extra_args = []
 # Prefix-matched `--resume <conversation_id>` delta caching (falls back to full prompt on edit/branch)
 session_cache_enabled = true
 session_cache_max_entries = 32   # hard ceiling: 128
-session_cache_ttl_secs = 1800
+session_cache_ttl_secs = 1800    # hard ceiling: 86400
 # Persistent warm `agy --input-format stream-json` workers kept alive between turns (0 disables)
 max_warm_workers = 2             # hard ceiling: 4
-warm_worker_ttl_secs = 300
+warm_worker_ttl_secs = 300       # hard ceiling: 3600
 "#
     }
 }
@@ -340,7 +352,15 @@ mod tests {
         assert!(cfg.validate().is_err());
 
         let mut cfg = Config::default();
+        cfg.agy.session_cache_ttl_secs = HARD_MAX_SESSION_CACHE_TTL_SECS + 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
         cfg.agy.max_warm_workers = HARD_MAX_WARM_WORKERS + 1;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.agy.warm_worker_ttl_secs = HARD_MAX_WARM_WORKER_TTL_SECS + 1;
         assert!(cfg.validate().is_err());
     }
 }
