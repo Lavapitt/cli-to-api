@@ -75,6 +75,26 @@ fn format_message_block(out: &mut String, msg: &ChatMessage) {
     out.push('\n');
 }
 
+fn compact_tool_definitions(defs: &[ToolDefinition]) -> String {
+    let compact: Vec<Value> = defs
+        .iter()
+        .map(|def| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".to_string(), json!(def.function.name));
+            if let Some(desc) = def.function.description.as_deref() {
+                if !desc.is_empty() {
+                    obj.insert("description".to_string(), json!(desc));
+                }
+            }
+            if let Some(params) = &def.function.parameters {
+                obj.insert("parameters".to_string(), params.clone());
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    serde_json::to_string(&compact).unwrap_or_else(|_| "[]".to_string())
+}
+
 pub fn flatten_messages(
     messages: &[ChatMessage],
     tools: Option<&[ToolDefinition]>,
@@ -82,21 +102,19 @@ pub fn flatten_messages(
 ) -> String {
     let mut out = String::new();
     out.push_str(
-        "You are serving as a chat-only language model behind an OpenAI-compatible API.\n\
-         Respond directly to the conversation below. Do NOT invoke any local CLI tools, shell commands, or file operations.\n\n",
+        "Chat-only language model behind an OpenAI-compatible API. Do NOT invoke local CLI tools, shell commands, or file operations.\n\n",
     );
 
     let active_tools = tools_are_active(tools, tool_choice);
     if active_tools {
         let defs = tools.unwrap_or(&[]);
-        out.push_str("=== AVAILABLE TOOLS (JSON) ===\n");
-        out.push_str(&serde_json::to_string_pretty(defs).unwrap_or_else(|_| "[]".to_string()));
-        out.push_str("\n\n=== TOOL CALLING PROTOCOL ===\n");
+        out.push_str("=== TOOLS ===\n");
+        out.push_str(&compact_tool_definitions(defs));
+        out.push_str("\n\n=== PROTOCOL ===\n");
         out.push_str(
-            "Respond STRICTLY with a JSON object matching the provided schema:\n\
-             - To answer the user normally: {\"type\":\"message\",\"content\":\"...\"}\n\
-             - To request tool calls: {\"type\":\"tool_calls\",\"content\":null,\"tool_calls\":[{\"name\":\"<tool_name>\",\"arguments\":{...}}]}\n\
-             Only call tools listed above. Put tool arguments as a JSON object under \"arguments\".\n",
+            "Reply with ONLY raw JSON (no markdown fences):\n\
+             - Message: {\"type\":\"message\",\"content\":\"...\"}\n\
+             - Tool call: {\"type\":\"tool_calls\",\"content\":null,\"tool_calls\":[{\"name\":\"<tool>\",\"arguments\":{...}}]}\n",
         );
         append_tool_choice_directive(&mut out, tool_choice);
         out.push('\n');
@@ -116,11 +134,20 @@ pub fn flatten_delta_messages(
     delta_messages: &[ChatMessage],
     tools: Option<&[ToolDefinition]>,
     tool_choice: Option<&Value>,
+    updated_system: Option<&str>,
 ) -> String {
     let mut out = String::new();
+    if let Some(sys) = updated_system {
+        if !sys.is_empty() {
+            out.push_str("[SYSTEM UPDATE]\n");
+            out.push_str(sys);
+            out.push_str("\n\n");
+        }
+    }
+
     if tools_are_active(tools, tool_choice) {
         out.push_str(
-            "Continue the conversation. Do NOT invoke local CLI tools; respond STRICTLY with the JSON tool/message envelope schema.\n",
+            "Continue the conversation. Reply with ONLY raw JSON (no markdown fences) matching the tool/message envelope.\n",
         );
         append_tool_choice_directive(&mut out, tool_choice);
         out.push('\n');
@@ -170,18 +197,88 @@ pub fn parse_tool_envelope(structured_output: Option<&Value>, raw_text: &str) ->
         }
     }
 
-    if let Ok(val) = serde_json::from_str::<Value>(raw_text.trim()) {
+    let trimmed = raw_text.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         if let Some(parsed) = parse_envelope_value(&val) {
             return parsed;
         }
     }
 
+    if let Some(unfenced) = strip_markdown_code_fence(trimmed) {
+        if let Ok(val) = serde_json::from_str::<Value>(unfenced) {
+            if let Some(parsed) = parse_envelope_value(&val) {
+                return parsed;
+            }
+        }
+    }
+
+    if let Some(parsed) = extract_embedded_envelope(trimmed) {
+        return parsed;
+    }
+
     ParsedTurn::Message(raw_text.to_string())
+}
+
+fn strip_markdown_code_fence(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("```")?;
+    let first_newline = rest.find('\n')?;
+    let body = &rest[first_newline + 1..];
+    let closing = body.rfind("```")?;
+    Some(body[..closing].trim())
+}
+
+fn extract_embedded_envelope(text: &str) -> Option<ParsedTurn> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let candidate = &text[i..=j];
+                                if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+                                    if let Some(parsed) = parse_envelope_value(&val) {
+                                        return Some(parsed);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_envelope_value(val: &Value) -> Option<ParsedTurn> {
     let obj = val.as_object()?;
-    let kind = obj.get("type").and_then(Value::as_str)?;
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("tool_calls").and_then(Value::as_array).map(|_| "tool_calls"))?;
 
     match kind {
         "tool_calls" => {
@@ -305,8 +402,11 @@ mod tests {
 
         let tools = vec![sample_tool()];
         let prompt = flatten_messages(&messages, Some(&tools), Some(&json!("auto")));
-        assert!(prompt.contains("chat-only"));
+        assert!(prompt.contains("Chat-only"));
+        assert!(prompt.contains("=== TOOLS ==="));
         assert!(prompt.contains("get_weather"));
+        assert!(!prompt.contains("\"type\":\"function\""));
+        assert!(!prompt.contains("\n  \"name\""));
         assert!(prompt.contains("Weather in Paris?"));
         assert!(prompt.contains("tool_call_id=call_abc"));
         assert!(prompt.contains("{\"temp_c\":18}"));
@@ -323,12 +423,63 @@ mod tests {
             tool_call_id: Some("call_xyz".to_string()),
         }];
         let tools = vec![sample_tool()];
-        let prompt = flatten_delta_messages(&delta, Some(&tools), Some(&json!("required")));
-        assert!(!prompt.contains("AVAILABLE TOOLS"));
+        let prompt = flatten_delta_messages(&delta, Some(&tools), Some(&json!("required")), None);
+        assert!(!prompt.contains("=== TOOLS ==="));
+        assert!(!prompt.contains("[SYSTEM UPDATE]"));
         assert!(prompt.contains("MUST invoke at least one tool"));
         assert!(prompt.contains("tool_call_id=call_xyz"));
         assert!(prompt.contains("{\"temp_c\":21}"));
         assert!(prompt.ends_with("[ASSISTANT]\n"));
+
+        let prompt_with_sys = flatten_delta_messages(
+            &delta,
+            Some(&tools),
+            Some(&json!("auto")),
+            Some("Current time: 2026-12-27T18:00Z"),
+        );
+        assert!(prompt_with_sys.starts_with("[SYSTEM UPDATE]\nCurrent time: 2026-12-27T18:00Z\n\n"));
+    }
+
+    #[test]
+    fn compact_tool_definitions_strips_wrapper_and_empty_fields() {
+        let defs = vec![ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "ping".to_string(),
+                description: Some(String::new()),
+                parameters: None,
+            },
+        }];
+        let compact = compact_tool_definitions(&defs);
+        assert_eq!(compact, r#"[{"name":"ping"}]"#);
+    }
+
+    #[test]
+    fn parses_fenced_embedded_and_untyped_tool_envelopes() {
+        let fenced = "```json\n{\"type\":\"tool_calls\",\"content\":null,\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Berlin\"}}]}\n```";
+        match parse_tool_envelope(None, fenced) {
+            ParsedTurn::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].function.name, "get_weather");
+                assert_eq!(calls[0].function.arguments, "{\"city\":\"Berlin\"}");
+            }
+            other => panic!("expected tool calls from fenced JSON, got {other:?}"),
+        }
+
+        let embedded = "Sure, checking now.\n{\"type\":\"message\",\"content\":\"Sunny {today}\"}\nDone.";
+        assert_eq!(
+            parse_tool_envelope(None, embedded),
+            ParsedTurn::Message("Sunny {today}".to_string())
+        );
+
+        let untyped = r#"{"tool_calls":[{"name":"ping","arguments":{"host":"127.0.0.1"}}]}"#;
+        match parse_tool_envelope(None, untyped) {
+            ParsedTurn::ToolCalls { calls, .. } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].function.name, "ping");
+            }
+            other => panic!("expected tool calls from untyped JSON, got {other:?}"),
+        }
     }
 
     #[test]

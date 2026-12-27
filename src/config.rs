@@ -102,6 +102,20 @@ pub struct AgyConfig {
     pub max_warm_workers: usize,
     /// Idle TTL in seconds before an unused warm `agy` worker process is terminated.
     pub warm_worker_ttl_secs: u64,
+    /// Generate a minimal `chat-only` custom agent (`excludeDefaultComponents: true`, `tools: []`)
+    /// inside the isolated workspace and pass `--agent chat-only` when no `--json-schema` is active.
+    pub minimal_agent: bool,
+    /// Discover installed global plugins via `<binary> plugin list` and exclude them inside the
+    /// isolated workspace via `.agents/plugins.json`.
+    pub exclude_global_plugins: bool,
+    /// Use a single-turn prompt-level JSON envelope for OpenAI `tools` instead of `--json-schema`
+    /// (avoids `agy`'s internal multi-turn structured-output loop).
+    pub prompt_tool_calling: bool,
+    /// Keep reusing a cached conversation when only leading system/developer messages change,
+    /// sending a compact `[SYSTEM UPDATE]` delta to preserve live KV prompt caching.
+    pub allow_system_prompt_drift: bool,
+    /// Optional upper bound on reasoning effort (`minimal|low|medium|high|xhigh|max|ultra`).
+    pub max_effort: Option<String>,
 }
 
 impl Default for AgyConfig {
@@ -117,6 +131,11 @@ impl Default for AgyConfig {
             session_cache_ttl_secs: 1800,
             max_warm_workers: 2,
             warm_worker_ttl_secs: 300,
+            minimal_agent: true,
+            exclude_global_plugins: true,
+            prompt_tool_calling: true,
+            allow_system_prompt_drift: true,
+            max_effort: None,
         }
     }
 }
@@ -219,6 +238,17 @@ impl Config {
                 "agy.warm_worker_ttl_secs must be between 0 and {HARD_MAX_WARM_WORKER_TTL_SECS}"
             )));
         }
+        if let Some(max_eff) = self.agy.max_effort.as_deref() {
+            let trimmed = max_eff.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("none")
+                && crate::provider::agy::normalize_effort(trimmed).is_none()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "agy.max_effort '{trimmed}' is invalid; expected one of minimal, low, medium, high, xhigh, max, ultra"
+                )));
+            }
+        }
 
         Ok(())
     }
@@ -257,6 +287,12 @@ session_cache_ttl_secs = 1800    # hard ceiling: 86400
 # Persistent warm `agy --input-format stream-json` workers kept alive between turns (0 disables)
 max_warm_workers = 2             # hard ceiling: 4
 warm_worker_ttl_secs = 300       # hard ceiling: 3600
+# Token & live prompt-cache optimizations
+minimal_agent = true             # use minimal chat-only custom agent (excludeDefaultComponents: true)
+exclude_global_plugins = true    # exclude global agy plugins/rules/MCPs via .agents/plugins.json
+prompt_tool_calling = true       # single-turn prompt JSON tool envelope instead of --json-schema
+allow_system_prompt_drift = true # keep live conversation_id on leading system-prompt updates
+# max_effort = "medium"          # optional ceiling: minimal|low|medium|high|xhigh|max|ultra
 "#
     }
 }
@@ -291,6 +327,11 @@ mod tests {
         assert!(cfg.agy.session_cache_enabled);
         assert_eq!(cfg.agy.session_cache_max_entries, 32);
         assert_eq!(cfg.agy.max_warm_workers, 2);
+        assert!(cfg.agy.minimal_agent);
+        assert!(cfg.agy.exclude_global_plugins);
+        assert!(cfg.agy.prompt_tool_calling);
+        assert!(cfg.agy.allow_system_prompt_drift);
+        assert!(cfg.agy.max_effort.is_none());
     }
 
     #[test]
@@ -362,5 +403,17 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agy.warm_worker_ttl_secs = HARD_MAX_WARM_WORKER_TTL_SECS + 1;
         assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.agy.max_effort = Some("bogus".to_string());
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = Config::default();
+        cfg.agy.max_effort = Some("medium".to_string());
+        assert!(cfg.validate().is_ok());
+
+        let mut cfg = Config::default();
+        cfg.agy.max_effort = Some("none".to_string());
+        assert!(cfg.validate().is_ok());
     }
 }

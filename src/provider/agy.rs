@@ -33,6 +33,7 @@ struct WorkerConfigSig {
     model: Option<String>,
     effort: Option<String>,
     schema_hash: Option<[u8; 32]>,
+    minimal_agent: bool,
 }
 
 #[derive(Debug)]
@@ -40,11 +41,24 @@ struct IsolatedWorkspace {
     _temp_dir: TempDir,
     root: PathBuf,
     settings_path: PathBuf,
+    minimal_agent: bool,
     schema_paths: Mutex<HashMap<[u8; 32], PathBuf>>,
 }
 
+const CHAT_ONLY_AGENT_NAME: &str = "chat-only";
+const CHAT_ONLY_AGENT_MD: &str = r#"---
+name: chat-only
+description: Minimal chat-only language model backend for cli-to-api.
+tools: []
+excludeDefaultComponents: true
+mainAgent: true
+subagent: false
+---
+You are a chat-only language model behind an OpenAI-compatible API. Respond directly and concisely to the conversation. Do not invoke any local tools, commands, or file operations.
+"#;
+
 impl IsolatedWorkspace {
-    fn create() -> Result<Self, ProviderError> {
+    fn create(minimal_agent: bool, excluded_plugins: &[String]) -> Result<Self, ProviderError> {
         let dir = TempDir::new()?;
         let root = dir.path().to_path_buf();
         let settings = json!({
@@ -65,10 +79,27 @@ impl IsolatedWorkspace {
         let settings_path = root.join("settings.json");
         std::fs::write(&settings_path, serde_json::to_vec(&settings).unwrap())?;
 
+        if minimal_agent {
+            let agent_dir = root.join(".agents").join("agents").join(CHAT_ONLY_AGENT_NAME);
+            std::fs::create_dir_all(&agent_dir)?;
+            std::fs::write(agent_dir.join("agent.md"), CHAT_ONLY_AGENT_MD)?;
+        }
+
+        if !excluded_plugins.is_empty() {
+            let agents_dir = root.join(".agents");
+            std::fs::create_dir_all(&agents_dir)?;
+            let plugins_json = json!({ "exclude": excluded_plugins });
+            std::fs::write(
+                agents_dir.join("plugins.json"),
+                serde_json::to_vec(&plugins_json).unwrap(),
+            )?;
+        }
+
         Ok(Self {
             _temp_dir: dir,
             root,
             settings_path,
+            minimal_agent,
             schema_paths: Mutex::new(HashMap::new()),
         })
     }
@@ -104,6 +135,7 @@ struct WarmWorker {
     stderr_buf: Arc<Mutex<String>>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     last_used: Instant,
+    turn_count: u32,
 }
 
 impl WarmWorker {
@@ -238,16 +270,26 @@ impl WarmWorkerPool {
         });
 
         while guard.len() >= self.max_workers {
-            if let Some(oldest_idx) = guard
+            // Prefer evicting single-turn utility workers before multi-turn active chats.
+            let victim_idx = guard
                 .iter()
                 .enumerate()
+                .filter(|(_, w)| w.turn_count <= 1)
                 .min_by_key(|(_, w)| w.last_used)
                 .map(|(i, _)| i)
-            {
-                let evicted = guard.swap_remove(oldest_idx);
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, w)| w.last_used)
+                        .map(|(i, _)| i)
+                });
+            if let Some(evict_idx) = victim_idx {
+                let evicted = guard.swap_remove(evict_idx);
                 debug!(
                     conversation_id = %evicted.conversation_id,
-                    "evicting oldest idle warm agy worker"
+                    turn_count = evicted.turn_count,
+                    "evicting idle warm agy worker"
                 );
                 drop(evicted);
             } else {
@@ -277,12 +319,15 @@ pub struct AgyProvider {
     binary: String,
     default_model: Option<String>,
     default_effort: Option<String>,
+    max_effort: Option<String>,
     configured_models: Vec<String>,
     extra_args: Vec<String>,
     timeout_secs: u64,
     max_output_bytes: usize,
+    minimal_agent: bool,
+    exclude_global_plugins: bool,
     catalog: Arc<RwLock<Vec<ModelCatalogEntry>>>,
-    workspace: Arc<Mutex<Option<Arc<IsolatedWorkspace>>>>,
+    workspace: Arc<tokio::sync::Mutex<Option<Arc<IsolatedWorkspace>>>>,
     warm_pool: Arc<WarmWorkerPool>,
 }
 
@@ -296,27 +341,67 @@ impl AgyProvider {
             binary: config.binary.clone(),
             default_model: config.default_model.clone(),
             default_effort: config.default_effort.clone(),
+            max_effort: config.max_effort.clone(),
             configured_models: config.models.clone(),
             extra_args: config.extra_args.clone(),
             timeout_secs,
             max_output_bytes,
+            minimal_agent: config.minimal_agent,
+            exclude_global_plugins: config.exclude_global_plugins,
             catalog: Arc::new(RwLock::new(Vec::new())),
-            workspace: Arc::new(Mutex::new(None)),
+            workspace: Arc::new(tokio::sync::Mutex::new(None)),
             warm_pool,
         }
     }
 
-    fn get_workspace(&self) -> Result<Arc<IsolatedWorkspace>, ProviderError> {
-        let mut guard = self
-            .workspace
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    async fn fetch_installed_plugins(&self) -> Vec<String> {
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(&self.binary)
+                .args(["plugin", "list"])
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await;
+
+        match out {
+            Ok(Ok(res)) if res.status.success() => {
+                let text = String::from_utf8_lossy(&res.stdout);
+                let plugins = parse_plugin_list(&text);
+                debug!(count = plugins.len(), "discovered installed agy plugins");
+                plugins
+            }
+            Ok(Ok(res)) => {
+                debug!(status = %res.status, "agy plugin list returned non-zero status");
+                Vec::new()
+            }
+            Ok(Err(err)) => {
+                debug!(error = %err, "failed to execute agy plugin list");
+                Vec::new()
+            }
+            Err(_) => {
+                debug!("agy plugin list timed out");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn get_workspace(&self) -> Result<Arc<IsolatedWorkspace>, ProviderError> {
+        let mut guard = self.workspace.lock().await;
         if let Some(ws) = guard.as_ref() {
             if ws.settings_path.exists() {
                 return Ok(ws.clone());
             }
         }
-        let created = Arc::new(IsolatedWorkspace::create()?);
+        let excluded_plugins = if self.exclude_global_plugins {
+            self.fetch_installed_plugins().await
+        } else {
+            Vec::new()
+        };
+        let created = Arc::new(IsolatedWorkspace::create(
+            self.minimal_agent,
+            &excluded_plugins,
+        )?);
         *guard = Some(created.clone());
         Ok(created)
     }
@@ -380,6 +465,10 @@ impl AgyProvider {
             .arg("--settings")
             .arg(&ws.settings_path);
 
+        if sig.minimal_agent {
+            cmd.arg("--agent").arg(CHAT_ONLY_AGENT_NAME);
+        }
+
         if let Some(sp) = schema_path {
             cmd.arg("--json-schema").arg(sp);
         }
@@ -435,6 +524,7 @@ impl AgyProvider {
             stderr_buf,
             stderr_task: Some(stderr_task),
             last_used: Instant::now(),
+            turn_count: 0,
         })
     }
 
@@ -552,6 +642,7 @@ impl AgyProvider {
                         structured_output: res.structured_output,
                         usage,
                         conversation_id: cid,
+                        num_turns: res.num_turns,
                     });
                 }
                 _ => {}
@@ -560,6 +651,7 @@ impl AgyProvider {
 
         match turn_res {
             Ok(resp) => {
+                worker.turn_count = worker.turn_count.saturating_add(1);
                 match tokio::time::timeout(Duration::from_secs(5), write_handle).await {
                     Ok(Ok(Ok(recovered_stdin))) => {
                         worker.stdin = Some(recovered_stdin);
@@ -730,6 +822,7 @@ impl AgyProvider {
                     if let Ok(Ok(Ok(recovered_stdin))) =
                         tokio::time::timeout(Duration::from_secs(5), write_handle).await
                     {
+                        worker.turn_count = worker.turn_count.saturating_add(1);
                         worker.stdin = Some(recovered_stdin);
                         self.warm_pool.park(worker);
                     }
@@ -793,6 +886,7 @@ struct AgyJsonEnvelope {
     error: Option<String>,
     structured_output: Option<Value>,
     usage: Option<AgyUsage>,
+    num_turns: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -803,6 +897,10 @@ struct AgyUsage {
     output_tokens: u64,
     #[serde(default)]
     total_tokens: u64,
+    #[serde(default)]
+    cache_read_tokens: u64,
+    #[serde(default)]
+    thinking_tokens: u64,
 }
 
 impl From<AgyUsage> for ProviderUsage {
@@ -816,6 +914,8 @@ impl From<AgyUsage> for ProviderUsage {
             input_tokens: u.input_tokens,
             output_tokens: u.output_tokens,
             total_tokens: total,
+            cache_read_tokens: u.cache_read_tokens,
+            thinking_tokens: u.thinking_tokens,
         }
     }
 }
@@ -856,6 +956,7 @@ pub fn parse_agy_json_output(raw: &str) -> Result<ProviderResponse, ProviderErro
         structured_output: envelope.structured_output,
         usage,
         conversation_id: envelope.conversation_id.filter(|s| !s.is_empty()),
+        num_turns: envelope.num_turns,
     })
 }
 
@@ -960,11 +1061,12 @@ fn clamp_effort(target: &str, supported: &[String]) -> String {
         .unwrap_or_else(|| target.to_string())
 }
 
-pub fn resolve_model_and_effort(
+pub fn resolve_model_and_effort_with_cap(
     requested_model: Option<&str>,
     requested_effort: Option<&str>,
     default_model: Option<&str>,
     default_effort: Option<&str>,
+    max_effort: Option<&str>,
     catalog: &[ModelCatalogEntry],
 ) -> (Option<String>, Option<String>) {
     let raw_model = requested_model
@@ -996,6 +1098,14 @@ pub fn resolve_model_and_effort(
             .map(str::to_string)
     };
 
+    if let Some(cap) = max_effort.and_then(normalize_effort) {
+        if let Some(ref eff) = chosen_effort {
+            if effort_rank(eff) > effort_rank(cap) {
+                chosen_effort = Some(cap.to_string());
+            }
+        }
+    }
+
     if let Some(ref base) = base_model {
         if let Some(entry) = catalog.iter().find(|e| e.base == *base) {
             if entry.supported_efforts.is_empty() {
@@ -1007,6 +1117,41 @@ pub fn resolve_model_and_effort(
     }
 
     (base_model, chosen_effort)
+}
+
+pub fn resolve_model_and_effort(
+    requested_model: Option<&str>,
+    requested_effort: Option<&str>,
+    default_model: Option<&str>,
+    default_effort: Option<&str>,
+    catalog: &[ModelCatalogEntry],
+) -> (Option<String>, Option<String>) {
+    resolve_model_and_effort_with_cap(
+        requested_model,
+        requested_effort,
+        default_model,
+        default_effort,
+        None,
+        catalog,
+    )
+}
+
+pub fn parse_plugin_list(raw: &str) -> Vec<String> {
+    let mut plugins = Vec::new();
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let slug = rest
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !slug.is_empty() && !plugins.iter().any(|p| p == slug) {
+            plugins.push(slug.to_string());
+        }
+    }
+    plugins
 }
 
 pub fn parse_models_catalog(raw: &str) -> Vec<ModelCatalogEntry> {
@@ -1062,6 +1207,30 @@ impl CliProvider for AgyProvider {
 
     async fn evict_session(&self, conversation_id: &str) {
         self.warm_pool.evict_conversation(conversation_id);
+    }
+
+    async fn resolve_cache_key(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> (String, String) {
+        let catalog = self.get_catalog().await;
+        let (resolved_model, resolved_effort) = resolve_model_and_effort_with_cap(
+            model,
+            effort,
+            self.default_model.as_deref(),
+            self.default_effort.as_deref(),
+            self.max_effort.as_deref(),
+            &catalog,
+        );
+        (
+            resolved_model
+                .map(|m| m.to_ascii_lowercase())
+                .unwrap_or_default(),
+            resolved_effort
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default(),
+        )
     }
 
     async fn check(&self) -> ProviderHealth {
@@ -1180,13 +1349,14 @@ impl CliProvider for AgyProvider {
 
     async fn complete(&self, req: ProviderRequest) -> Result<ProviderResponse, ProviderError> {
         let catalog = self.get_catalog().await;
-        let ws = self.get_workspace()?;
+        let ws = self.get_workspace().await?;
 
-        let (resolved_model, resolved_effort) = resolve_model_and_effort(
+        let (resolved_model, resolved_effort) = resolve_model_and_effort_with_cap(
             req.model.as_deref(),
             req.effort.as_deref(),
             self.default_model.as_deref(),
             self.default_effort.as_deref(),
+            self.max_effort.as_deref(),
             &catalog,
         );
 
@@ -1198,10 +1368,14 @@ impl CliProvider for AgyProvider {
             None => (None, None),
         };
 
+        // Never combine `--agent chat-only` (tools: []) with `--json-schema`, because
+        // `agy --json-schema` requires its internal finish tool and would loop extra turns.
+        let use_minimal_agent = ws.minimal_agent && schema_path.is_none();
         let sig = WorkerConfigSig {
             model: resolved_model,
             effort: resolved_effort,
             schema_hash,
+            minimal_agent: use_minimal_agent,
         };
 
         if let Some(ref cid) = req.resume_conversation_id {
@@ -1239,13 +1413,14 @@ impl CliProvider for AgyProvider {
         req: ProviderRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
         let catalog = self.get_catalog().await;
-        let ws = self.get_workspace()?;
+        let ws = self.get_workspace().await?;
 
-        let (resolved_model, resolved_effort) = resolve_model_and_effort(
+        let (resolved_model, resolved_effort) = resolve_model_and_effort_with_cap(
             req.model.as_deref(),
             req.effort.as_deref(),
             self.default_model.as_deref(),
             self.default_effort.as_deref(),
+            self.max_effort.as_deref(),
             &catalog,
         );
 
@@ -1257,10 +1432,12 @@ impl CliProvider for AgyProvider {
             None => (None, None),
         };
 
+        let use_minimal_agent = ws.minimal_agent && schema_path.is_none();
         let sig = WorkerConfigSig {
             model: resolved_model,
             effort: resolved_effort,
             schema_hash,
+            minimal_agent: use_minimal_agent,
         };
 
         let payload = encode_stream_json_user_turn(&req.prompt)?;
@@ -1543,6 +1720,7 @@ fn drive_worker_stream(
                     if let Ok(Ok(Ok(recovered_stdin))) =
                         tokio::time::timeout(Duration::from_secs(5), write_handle).await
                     {
+                        worker.turn_count = worker.turn_count.saturating_add(1);
                         worker.stdin = Some(recovered_stdin);
                         warm_pool.park(worker);
                     }
@@ -1575,14 +1753,72 @@ mod tests {
 
     #[test]
     fn isolated_workspace_caches_schema_paths_deterministically() {
-        let ws = IsolatedWorkspace::create().unwrap();
+        let ws =
+            IsolatedWorkspace::create(true, &["cad".to_string(), "canva".to_string()]).unwrap();
         assert!(ws.settings_path.exists());
+        let agent_md = ws
+            .root
+            .join(".agents")
+            .join("agents")
+            .join(CHAT_ONLY_AGENT_NAME)
+            .join("agent.md");
+        assert!(agent_md.exists());
+        let agent_text = std::fs::read_to_string(&agent_md).unwrap();
+        assert!(agent_text.contains("excludeDefaultComponents: true"));
+        assert!(agent_text.contains("tools: []"));
+
+        let plugins_json = ws.root.join(".agents").join("plugins.json");
+        assert!(plugins_json.exists());
+        let parsed: Value =
+            serde_json::from_slice(&std::fs::read(&plugins_json).unwrap()).unwrap();
+        assert_eq!(parsed["exclude"], json!(["cad", "canva"]));
+
         let schema = json!({"type": "object", "properties": {"a": {"type": "string"}}});
         let (h1, p1) = ws.schema_path_for(&schema).unwrap();
         let (h2, p2) = ws.schema_path_for(&schema).unwrap();
         assert_eq!(h1, h2);
         assert_eq!(p1, p2);
         assert!(p1.exists());
+    }
+
+    #[test]
+    fn parses_plugin_list_and_caps_max_effort() {
+        let raw = "\
+Installed plugins:
+- cad (enabled, 0.6.19)
+    Source:     antigravity-plugins-official
+    Components: 8 skills, 1 rule, 1 MCP server
+- canva (enabled, 1.2.0-agy.6746c964)
+- cad (duplicate)
+  - ignored-indented (enabled)
+";
+        assert_eq!(parse_plugin_list(raw), vec!["cad", "canva"]);
+
+        let catalog = parse_models_catalog(
+            "gemini-4-neon-low\tL\ngemini-4-neon-medium\tM\ngemini-4-neon-high\tH\ngemini-4-neon-xhigh\tX\n",
+        );
+        assert_eq!(
+            resolve_model_and_effort_with_cap(
+                Some("gemini-4-neon"),
+                Some("xhigh"),
+                None,
+                None,
+                Some("medium"),
+                &catalog
+            ),
+            (Some("gemini-4-neon".into()), Some("medium".into()))
+        );
+        assert_eq!(
+            resolve_model_and_effort_with_cap(
+                Some("gemini-4-neon"),
+                Some("low"),
+                None,
+                None,
+                Some("medium"),
+                &catalog
+            ),
+            (Some("gemini-4-neon".into()), Some("low".into()))
+        );
     }
 
     #[test]
@@ -1593,13 +1829,22 @@ mod tests {
             "response": "Hello world\n",
             "duration_seconds": 1.2,
             "num_turns": 1,
-            "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 }
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "thinking_tokens": 3,
+                "cache_read_tokens": 7,
+                "total_tokens": 15
+            }
         }"#;
         let res = parse_agy_json_output(raw).unwrap();
         assert_eq!(res.text, "Hello world\n");
         assert_eq!(res.conversation_id.as_deref(), Some("abc"));
+        assert_eq!(res.num_turns, Some(1));
         assert_eq!(res.usage.input_tokens, 10);
         assert_eq!(res.usage.output_tokens, 5);
+        assert_eq!(res.usage.thinking_tokens, 3);
+        assert_eq!(res.usage.cache_read_tokens, 7);
         assert_eq!(res.usage.total_tokens, 15);
     }
 

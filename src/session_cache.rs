@@ -19,6 +19,7 @@ struct CachedEntry {
     conversation_id: String,
     cumulative_usage: ProviderUsage,
     last_used: Instant,
+    body_hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +27,14 @@ pub struct SessionHit {
     pub conversation_id: String,
     pub split_index: usize,
     pub prev_usage: ProviderUsage,
+    pub system_prompt_updated: Option<String>,
+    pub match_kind: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionLookup {
+    Hit(SessionHit),
+    Miss(&'static str),
 }
 
 pub struct SessionCache {
@@ -51,7 +60,11 @@ impl SessionCache {
         let mut hasher = Sha256::new();
         if let Some(defs) = tools {
             hasher.update(b"tools:");
-            if let Ok(bytes) = serde_json::to_vec(defs) {
+            let canonical: Vec<Value> = defs
+                .iter()
+                .filter_map(|d| serde_json::to_value(d).ok())
+                .collect();
+            if let Ok(bytes) = serde_json::to_vec(&canonical) {
                 hasher.update((bytes.len() as u64).to_le_bytes());
                 hasher.update(&bytes);
             }
@@ -73,6 +86,11 @@ impl SessionCache {
     /// Finds and claims (removes) the longest cached prefix `messages[0..split]`
     /// (with `1 <= split < messages.len()`) matching `(model, effort, schema_sig)`.
     ///
+    /// When `allow_system_prompt_drift` is true and no exact prefix hit is found,
+    /// attempts to match the post-system conversation body (requiring at least one
+    /// matched non-system message) so dynamic timestamps/memory in leading system
+    /// messages do not bust `agy`'s live KV prompt cache.
+    ///
     /// Claiming on hit guarantees that an aborted or concurrent turn can never reuse
     /// or corrupt a conversation whose remote state may already have diverged.
     pub fn take_longest_prefix(
@@ -81,9 +99,13 @@ impl SessionCache {
         effort: Option<&str>,
         schema_sig: &[u8; 32],
         messages: &[ChatMessage],
-    ) -> Option<SessionHit> {
-        if self.max_entries == 0 || self.ttl.is_zero() || messages.len() < 2 {
-            return None;
+        allow_system_prompt_drift: bool,
+    ) -> SessionLookup {
+        if self.max_entries == 0 || self.ttl.is_zero() {
+            return SessionLookup::Miss("cache_disabled");
+        }
+        if messages.len() < 2 {
+            return SessionLookup::Miss("new_conversation");
         }
 
         let norm_model = normalize_opt(model);
@@ -105,15 +127,70 @@ impl SessionCache {
                 messages_hash: prefix_hashes[split - 1],
             };
             if let Some(entry) = map.remove(&key) {
-                return Some(SessionHit {
+                return SessionLookup::Hit(SessionHit {
                     conversation_id: entry.conversation_id,
                     split_index: split,
                     prev_usage: entry.cumulative_usage,
+                    system_prompt_updated: None,
+                    match_kind: "exact",
                 });
             }
         }
 
-        None
+        if allow_system_prompt_drift {
+            let sys_count = leading_system_count(messages);
+            if sys_count > 0 && messages.len() > sys_count + 1 {
+                let body_hashes = compute_prefix_hashes(&messages[sys_count..]);
+                for split in (sys_count + 1..messages.len()).rev() {
+                    let target_body_hash = body_hashes[split - sys_count - 1];
+                    let best_key = map
+                        .iter()
+                        .filter(|(k, v)| {
+                            k.model == norm_model
+                                && k.effort == norm_effort
+                                && k.schema_sig == *schema_sig
+                                && v.body_hash == Some(target_body_hash)
+                        })
+                        .max_by_key(|(_, v)| v.last_used)
+                        .map(|(k, _)| k.clone());
+
+                    if let Some(key) = best_key {
+                        if let Some(entry) = map.remove(&key) {
+                            let updated_sys = join_leading_system_text(&messages[..sys_count]);
+                            return SessionLookup::Hit(SessionHit {
+                                conversation_id: entry.conversation_id,
+                                split_index: split,
+                                prev_usage: entry.cumulative_usage,
+                                system_prompt_updated: if updated_sys.is_empty() {
+                                    None
+                                } else {
+                                    Some(updated_sys)
+                                },
+                                match_kind: "system_drift",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let reason = if map.is_empty() {
+            "cache_empty"
+        } else if !map
+            .keys()
+            .any(|k| k.model == norm_model && k.effort == norm_effort)
+        {
+            "model_or_effort_changed"
+        } else if !map
+            .keys()
+            .any(|k| k.model == norm_model && k.effort == norm_effort && k.schema_sig == *schema_sig)
+        {
+            "tools_or_schema_changed"
+        } else {
+            "history_mismatch"
+        };
+
+        SessionLookup::Miss(reason)
     }
 
     /// Stores a completed conversation transcript hash -> `conversation_id`.
@@ -137,6 +214,13 @@ impl SessionCache {
         let prefix_hashes = compute_prefix_hashes(messages);
         let Some(&messages_hash) = prefix_hashes.last() else {
             return;
+        };
+
+        let sys_count = leading_system_count(messages);
+        let body_hash = if sys_count > 0 && messages.len() > sys_count {
+            compute_prefix_hashes(&messages[sys_count..]).pop()
+        } else {
+            None
         };
 
         let key = SessionKey {
@@ -172,6 +256,7 @@ impl SessionCache {
                 conversation_id,
                 cumulative_usage,
                 last_used: now,
+                body_hash,
             },
         );
     }
@@ -207,6 +292,32 @@ fn prune_expired(map: &mut HashMap<SessionKey, CachedEntry>, now: Instant, ttl: 
     map.retain(|_, v| now.saturating_duration_since(v.last_used) < ttl);
 }
 
+fn leading_system_count(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .take_while(|m| {
+            let role = m.role.trim();
+            role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")
+        })
+        .count()
+}
+
+fn join_leading_system_text(sys_msgs: &[ChatMessage]) -> String {
+    sys_msgs
+        .iter()
+        .filter_map(|m| m.content.as_ref().map(|c| c.as_text()))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn canonicalize_json_str(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| raw.to_string()),
+        Err(_) => raw.to_string(),
+    }
+}
+
 fn compute_prefix_hashes(messages: &[ChatMessage]) -> Vec<[u8; 32]> {
     let mut out = Vec::with_capacity(messages.len());
     let mut hasher = Sha256::new();
@@ -230,7 +341,8 @@ fn compute_prefix_hashes(messages: &[ChatMessage]) -> Vec<[u8; 32]> {
             for call in calls {
                 update_field(&mut hasher, b"id", call.id.as_bytes());
                 update_field(&mut hasher, b"fn", call.function.name.as_bytes());
-                update_field(&mut hasher, b"args", call.function.arguments.as_bytes());
+                let canon_args = canonicalize_json_str(&call.function.arguments);
+                update_field(&mut hasher, b"args", canon_args.as_bytes());
             }
         } else {
             hasher.update(b"tc:0");
@@ -276,6 +388,17 @@ mod tests {
         }
     }
 
+    fn expect_hit(res: SessionLookup) -> SessionHit {
+        match res {
+            SessionLookup::Hit(hit) => hit,
+            SessionLookup::Miss(reason) => panic!("expected cache hit, got miss ({reason})"),
+        }
+    }
+
+    fn is_miss(res: &SessionLookup) -> bool {
+        matches!(res, SessionLookup::Miss(_))
+    }
+
     #[test]
     fn hits_on_appended_user_and_multi_tool_messages() {
         let cache = SessionCache::new(8, Duration::from_secs(60));
@@ -292,6 +415,7 @@ mod tests {
                 input_tokens: 100,
                 output_tokens: 20,
                 total_tokens: 120,
+                ..ProviderUsage::default()
             },
         );
 
@@ -300,12 +424,18 @@ mod tests {
             msg("assistant", "Hi there!"),
             msg("user", "What's 2+2?"),
         ];
-        let hit = cache
-            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &turn2_req)
-            .expect("expected prefix hit");
+        let hit = expect_hit(cache.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn2_req,
+            true,
+        ));
         assert_eq!(hit.conversation_id, "conv-1");
         assert_eq!(hit.split_index, 2);
         assert_eq!(hit.prev_usage.input_tokens, 100);
+        assert_eq!(hit.match_kind, "exact");
+        assert!(hit.system_prompt_updated.is_none());
 
         let mut turn3 = turn2_req;
         turn3.push(ChatMessage {
@@ -341,10 +471,156 @@ mod tests {
         });
         turn4_req.push(msg("user", "Double check it"));
 
-        let hit2 = cache
-            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &turn4_req)
-            .expect("expected multi-message hit");
+        let hit2 = expect_hit(cache.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn4_req,
+            true,
+        ));
         assert_eq!(hit2.split_index, 4);
+    }
+
+    #[test]
+    fn canonicalizes_tool_call_arguments_for_cache_hits() {
+        let cache = SessionCache::new(8, Duration::from_secs(60));
+        let sig = SessionCache::hash_schema_context(None, None);
+
+        let turn1 = vec![
+            msg("user", "Find weather"),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: None,
+                name: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_1".to_string(),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: "get_weather".to_string(),
+                        arguments: r#"{"city":"Paris","units":"metric"}"#.to_string(),
+                    },
+                }]),
+                tool_call_id: None,
+            },
+        ];
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn1,
+            "conv-canon".to_string(),
+            ProviderUsage::default(),
+        );
+
+        // Client re-serializes arguments with spaces and reversed key order.
+        let turn2 = vec![
+            msg("user", "Find weather"),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: None,
+                name: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_1".to_string(),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: "get_weather".to_string(),
+                        arguments: r#"{ "units": "metric", "city": "Paris" }"#.to_string(),
+                    },
+                }]),
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some(MessageContent::Text("18C".to_string())),
+                name: Some("get_weather".to_string()),
+                tool_calls: None,
+                tool_call_id: Some("call_1".to_string()),
+            },
+        ];
+        let hit = expect_hit(cache.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn2,
+            true,
+        ));
+        assert_eq!(hit.conversation_id, "conv-canon");
+        assert_eq!(hit.match_kind, "exact");
+    }
+
+    #[test]
+    fn hits_on_leading_system_prompt_drift_without_colliding_new_chats() {
+        let cache = SessionCache::new(8, Duration::from_secs(60));
+        let sig = SessionCache::hash_schema_context(None, None);
+
+        let turn1 = vec![
+            msg("system", "Time: 10:00"),
+            msg("user", "Hi"),
+            msg("assistant", "Hello!"),
+        ];
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn1,
+            "conv-sys".to_string(),
+            ProviderUsage::default(),
+        );
+
+        // Brand-new chat with updated system prompt MUST miss (no non-system message match).
+        let brand_new = vec![msg("system", "Time: 10:05"), msg("user", "Completely new")];
+        assert!(is_miss(&cache.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &brand_new,
+            true,
+        )));
+
+        // Continuation of the same chat with updated system timestamp MUST hit via system_drift.
+        let continued = vec![
+            msg("system", "Time: 10:05"),
+            msg("user", "Hi"),
+            msg("assistant", "Hello!"),
+            msg("user", "How are you?"),
+        ];
+        let hit = expect_hit(cache.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &continued,
+            true,
+        ));
+        assert_eq!(hit.conversation_id, "conv-sys");
+        assert_eq!(hit.split_index, 3);
+        assert_eq!(hit.match_kind, "system_drift");
+        assert_eq!(hit.system_prompt_updated.as_deref(), Some("Time: 10:05"));
+
+        // Non-system edit still misses cleanly.
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn1,
+            "conv-sys-2".to_string(),
+            ProviderUsage::default(),
+        );
+        let body_edited = vec![
+            msg("system", "Time: 10:05"),
+            msg("user", "Hi edited"),
+            msg("assistant", "Hello!"),
+            msg("user", "How are you?"),
+        ];
+        assert!(matches!(
+            cache.take_longest_prefix(
+                Some("gemini-helium"),
+                Some("low"),
+                &sig,
+                &body_edited,
+                true,
+            ),
+            SessionLookup::Miss("history_mismatch")
+        ));
     }
 
     #[test]
@@ -376,23 +652,27 @@ mod tests {
             msg("assistant", "Hi"),
             msg("user", "Next"),
         ];
-        assert!(cache
-            .take_longest_prefix(Some("gemini-4-neon"), Some("low"), &sig1, &turn2)
-            .is_none());
-        assert!(cache
-            .take_longest_prefix(Some("gemini-helium"), Some("high"), &sig1, &turn2)
-            .is_none());
-        assert!(cache
-            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig2, &turn2)
-            .is_none());
+        assert!(matches!(
+            cache.take_longest_prefix(Some("gemini-4-neon"), Some("low"), &sig1, &turn2, true),
+            SessionLookup::Miss("model_or_effort_changed")
+        ));
+        assert!(matches!(
+            cache.take_longest_prefix(Some("gemini-helium"), Some("high"), &sig1, &turn2, true),
+            SessionLookup::Miss("model_or_effort_changed")
+        ));
+        assert!(matches!(
+            cache.take_longest_prefix(Some("gemini-helium"), Some("low"), &sig2, &turn2, true),
+            SessionLookup::Miss("tools_or_schema_changed")
+        ));
         let edited = vec![
             msg("user", "Hello (edited)"),
             msg("assistant", "Hi"),
             msg("user", "Next"),
         ];
-        assert!(cache
-            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig1, &edited)
-            .is_none());
+        assert!(matches!(
+            cache.take_longest_prefix(Some("gemini-helium"), Some("low"), &sig1, &edited, true),
+            SessionLookup::Miss("history_mismatch")
+        ));
     }
 
     #[test]
@@ -432,9 +712,13 @@ mod tests {
             msg("assistant", "A1"),
             msg("user", "U2 edited"),
         ];
-        assert!(cache
-            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &branched)
-            .is_none());
+        assert!(is_miss(&cache.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &branched,
+            true,
+        )));
 
         // Advancing the linear conversation still hits the latest tip.
         let linear = vec![
@@ -444,9 +728,13 @@ mod tests {
             msg("assistant", "A2"),
             msg("user", "U3"),
         ];
-        let hit = cache
-            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &linear)
-            .expect("expected tip hit");
+        let hit = expect_hit(cache.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &linear,
+            true,
+        ));
         assert_eq!(hit.conversation_id, "conv-1");
         assert_eq!(hit.split_index, 4);
     }
@@ -467,13 +755,18 @@ mod tests {
         );
 
         let req = vec![msg("user", "U1"), msg("assistant", "A1"), msg("user", "U2")];
-        assert!(cache
-            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &req)
-            .is_some());
+        assert!(matches!(
+            cache.take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &req, true),
+            SessionLookup::Hit(_)
+        ));
         // Second lookup before store (concurrent request or aborted turn) must miss.
-        assert!(cache
-            .take_longest_prefix(Some("gemini-helium"), Some("low"), &sig, &req)
-            .is_none());
+        assert!(is_miss(&cache.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &req,
+            true,
+        )));
     }
 
     #[test]

@@ -11,10 +11,10 @@ A cross-platform, single-binary, OpenAI-compatible HTTP wrapper for the **Antigr
   - `GET /health`
   - `GET /v1/models`
   - `POST /v1/chat/completions` (non-streaming, SSE streaming, `response_format: { type: "json_schema" }`, and `reasoning_effort`).
-- **Hermes Agent tool-calling compatibility**: Translates OpenAI `tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages into `agy --json-schema` structured responses, returning standard `choices[0].message.tool_calls` (both streaming SSE and non-streaming).
-- **Chat-only isolation with reusable workspace**: Runs `agy` inside a persistent isolated temporary directory (cleaned up on exit) with `--disable-slash-commands` and a static `--settings` file (`agentMode: ""`, `toolPermission: "strict"`, and explicit `permissions.deny` rules covering `read_file(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, `command(*)`, and `mcp(*)`). Your harness (e.g., Hermes) owns tool execution, not `agy`.
+- **Hermes Agent tool-calling compatibility**: Translates OpenAI `tools`, `tool_choice`, assistant `tool_calls`, and `role: "tool"` messages into a single-turn compact JSON envelope (`prompt_tool_calling = true`, avoiding `agy --json-schema`'s extra validation turn) and returns standard `choices[0].message.tool_calls` (both streaming SSE and non-streaming). Set `prompt_tool_calling = false` to use legacy `--json-schema` enforcement.
+- **Minimal token overhead & live prompt-cache preservation**: Runs `agy` inside a persistent isolated temporary directory (cleaned up on exit) with `--disable-slash-commands`, a static `--settings` file (`agentMode: ""`, `toolPermission: "strict"`, and explicit `permissions.deny` rules covering `read_file(*)`, `write_file(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, `command(*)`, and `mcp(*)`), a minimal `--agent chat-only` definition (`excludeDefaultComponents: true`, `tools: []`) when no `--json-schema` is active, and `.agents/plugins.json` excluding global installed plugins. Reports `usage.prompt_tokens_details.cached_tokens` and `usage.completion_tokens_details.reasoning_tokens` from `agy` usage telemetry.
 - **Stdin prompt delivery (`--input-format stream-json`)**: Sends prompts as NDJSON over `stdin` instead of command-line arguments, avoiding OS `ARG_MAX` / Linux's 128 KiB `MAX_ARG_STRLEN` (`E2BIG`) ceiling on long conversations.
-- **Prefix-matched session caching & warm workers**: Caches `(model, effort, tools, schema, messages_prefix_hash) -> conversation_id` in memory (bounded LRU + TTL) and keeps a bounded pool of warm `agy --input-format stream-json` workers alive between turns. Matching follow-ups send only the newly appended delta messages without cold-starting `agy` (falling back cleanly to `--resume` or a full stateless prompt whenever history is edited, branched, or a session expires).
+- **Prefix-matched session caching & warm workers**: Caches resolved `(model, effort, tools, schema, messages_prefix_hash) -> conversation_id` in memory (bounded LRU + TTL), canonicalizes tool-call arguments before hashing, preserves live `conversation_id` across leading system-prompt updates via `[SYSTEM UPDATE]` deltas (`allow_system_prompt_drift = true`), and keeps a bounded pool of warm `agy --input-format stream-json` workers alive between turns (preferring to evict single-turn workers before active multi-turn chats). Matching follow-ups send only the newly appended delta messages without cold-starting `agy` (falling back cleanly to `--resume` or a full stateless prompt whenever history is edited, branched, or a session expires).
 - **Cross-platform safe**: Passes `--settings` and `--json-schema` as cached file paths (avoiding Windows shell quote stripping) and uses `kill_on_drop(true)` so disconnected clients immediately stop child CLI processes.
 
 ## Quickstart
@@ -150,6 +150,11 @@ Hard ceilings are enforced in code so the wrapper cannot accidentally flood your
 | `agy.session_cache_ttl_secs` | `1800` | `86400` |
 | `agy.max_warm_workers` | `2` | `4` (`0` disables) |
 | `agy.warm_worker_ttl_secs` | `300` | `3600` |
+| `agy.minimal_agent` | `true` | `bool` |
+| `agy.exclude_global_plugins` | `true` | `bool` |
+| `agy.prompt_tool_calling` | `true` | `bool` |
+| `agy.allow_system_prompt_drift` | `true` | `bool` |
+| `agy.max_effort` | unset | `minimal\|low\|medium\|high\|xhigh\|max\|ultra` |
 
 When a rate or concurrency limit is hit, the server responds with `429 Too Many Requests`, an OpenAI-formatted error JSON body, and a `Retry-After` header.
 

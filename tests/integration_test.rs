@@ -97,8 +97,11 @@ impl CliProvider for MockProvider {
                 input_tokens: 12 * call_num,
                 output_tokens: 8 * call_num,
                 total_tokens: 20 * call_num,
+                cache_read_tokens: if call_num > 1 { 6 * call_num } else { 0 },
+                thinking_tokens: 2 * call_num,
             },
             conversation_id: self.conversation_id.clone(),
+            num_turns: Some(1),
         })
     }
 
@@ -135,6 +138,8 @@ impl CliProvider for MockProvider {
                 input_tokens: 5,
                 output_tokens: 4,
                 total_tokens: 9,
+                cache_read_tokens: 3,
+                thinking_tokens: 1,
             }));
             yield Ok(StreamEvent::Done);
         };
@@ -275,23 +280,21 @@ async fn non_streaming_and_streaming_chat_completions() {
     assert!(text.contains("\"Hello \""));
     assert!(text.contains("\"world!\""));
     assert!(text.contains("\"finish_reason\":\"stop\""));
-    assert!(text.contains("\"total_tokens\":9"));
+    assert!(text.contains("\"prompt_tokens\":8"));
+    assert!(text.contains("\"cached_tokens\":3"));
+    assert!(text.contains("\"reasoning_tokens\":1"));
+    assert!(text.contains("\"total_tokens\":12"));
     assert!(text.contains("data: [DONE]"));
 }
 
 #[tokio::test]
 async fn hermes_tool_calling_non_streaming_and_streaming() {
+    // Default `prompt_tool_calling = true`: no --json-schema, parses fenced JSON tool calls.
     let provider = Arc::new(MockProvider {
         requests: Mutex::new(Vec::new()),
         evicted: Mutex::new(Vec::new()),
-        response_text: String::new(),
-        structured_output: Some(json!({
-            "type": "tool_calls",
-            "content": null,
-            "tool_calls": [
-                { "name": "read_file", "arguments": { "path": "README.md" } }
-            ]
-        })),
+        response_text: "```json\n{\"type\":\"tool_calls\",\"content\":null,\"tool_calls\":[{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\",\"mode\":\"r\"}}]}\n```".to_string(),
+        structured_output: None,
         stream_chunks: vec![],
         hold: None,
         conversation_id: Some("tool-conv-1".to_string()),
@@ -338,13 +341,12 @@ async fn hermes_tool_calling_non_streaming_and_streaming() {
         json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
         "read_file"
     );
-    assert_eq!(
-        json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
-        "{\"path\":\"README.md\"}"
-    );
-    assert!(provider.last_request().unwrap().json_schema.is_some());
+    let req1 = provider.last_request().unwrap();
+    assert!(req1.json_schema.is_none());
+    assert!(req1.prompt.contains("=== TOOLS ==="));
+    assert!(!req1.prompt.contains("\"type\":\"function\""));
 
-    // Turn 2: send tool result using the generated tool_call ID -> should hit session cache!
+    // Turn 2: re-serialize tool_call arguments with spaces and reversed key order -> MUST still hit cache!
     let tool_call_id = json["choices"][0]["message"]["tool_calls"][0]["id"]
         .as_str()
         .unwrap()
@@ -358,7 +360,7 @@ async fn hermes_tool_calling_non_streaming_and_streaming() {
             "tool_calls": [{
                 "id": tool_call_id,
                 "type": "function",
-                "function": {"name": "read_file", "arguments": "{\"path\":\"README.md\"}"}
+                "function": {"name": "read_file", "arguments": "{ \"mode\": \"r\", \"path\": \"README.md\" }"}
             }]
         },
         {
@@ -383,7 +385,7 @@ async fn hermes_tool_calling_non_streaming_and_streaming() {
     assert_eq!(resp2.status(), StatusCode::OK);
     let req2 = provider.last_request().unwrap();
     assert_eq!(req2.resume_conversation_id.as_deref(), Some("tool-conv-1"));
-    assert!(!req2.prompt.contains("=== AVAILABLE TOOLS (JSON) ==="));
+    assert!(!req2.prompt.contains("=== TOOLS ==="));
     assert!(req2.prompt.contains("README content"));
 
     let mut stream_req = tool_req;
@@ -412,6 +414,121 @@ async fn hermes_tool_calling_non_streaming_and_streaming() {
     assert!(sse.contains("\"read_file\""));
     assert!(sse.contains("\"finish_reason\":\"tool_calls\""));
     assert!(sse.contains("data: [DONE]"));
+}
+
+#[tokio::test]
+async fn legacy_json_schema_tool_calling_when_disabled() {
+    let mut cfg = Config::default();
+    cfg.agy.prompt_tool_calling = false;
+    let provider = Arc::new(MockProvider {
+        requests: Mutex::new(Vec::new()),
+        evicted: Mutex::new(Vec::new()),
+        response_text: String::new(),
+        structured_output: Some(json!({
+            "type": "tool_calls",
+            "content": null,
+            "tool_calls": [
+                { "name": "read_file", "arguments": { "path": "README.md" } }
+            ]
+        })),
+        stream_chunks: vec![],
+        hold: None,
+        conversation_id: Some("legacy-tool-conv".to_string()),
+        fail_on_resume: AtomicBool::new(false),
+        fail_in_stream_on_resume: AtomicBool::new(false),
+    });
+    let app = build_app(cfg, provider.clone());
+
+    let tool_req = json!({
+        "model": "gemini-helium",
+        "messages": [{"role": "user", "content": "Read README.md"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": { "type": "object" }
+            }
+        }],
+        "stream": false
+    });
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(tool_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
+    assert!(provider.last_request().unwrap().json_schema.is_some());
+}
+
+#[tokio::test]
+async fn system_prompt_drift_hits_session_cache_and_sends_update() {
+    let provider = Arc::new(MockProvider::simple("Noted"));
+    let app = build_app(Config::default(), provider.clone());
+
+    let turn1 = json!({
+        "model": "gemini-helium",
+        "messages": [
+            {"role": "system", "content": "Time: 10:00"},
+            {"role": "user", "content": "Remember ALPHA"}
+        ],
+        "stream": false
+    });
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(turn1.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    let turn2 = json!({
+        "model": "gemini-helium",
+        "messages": [
+            {"role": "system", "content": "Time: 10:05"},
+            {"role": "user", "content": "Remember ALPHA"},
+            {"role": "assistant", "content": "Noted"},
+            {"role": "user", "content": "What was the word?"}
+        ],
+        "stream": false
+    });
+    let r2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(turn2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let body = r2.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["usage"]["prompt_tokens_details"]["cached_tokens"], 12);
+    assert_eq!(json["usage"]["completion_tokens_details"]["reasoning_tokens"], 2);
+
+    let req2 = provider.last_request().unwrap();
+    assert_eq!(req2.resume_conversation_id.as_deref(), Some("mock-conv-1"));
+    assert!(req2.prompt.contains("[SYSTEM UPDATE]\nTime: 10:05"));
+    assert!(!req2.prompt.contains("Remember ALPHA"));
+    assert!(req2.prompt.contains("What was the word?"));
 }
 
 #[tokio::test]
@@ -828,16 +945,23 @@ if [ "$1" = "models" ]; then
   echo "gemini-helium-low	Gemini Helium (Low)"
   exit 0
 fi
+if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
+  echo "Installed plugins:"
+  echo "- cad (enabled, 0.6.19)"
+  exit 0
+fi
 INPUT_FMT=""
 OUTPUT_FMT=""
 SETTINGS=""
 SCHEMA=""
+AGENT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --input-format) INPUT_FMT="$2"; shift 2 ;;
     --output-format) OUTPUT_FMT="$2"; shift 2 ;;
     --settings) SETTINGS="$2"; shift 2 ;;
     --json-schema) SCHEMA="$2"; shift 2 ;;
+    --agent) AGENT="$2"; shift 2 ;;
     --resume) shift 2 ;;
     --model) shift 2 ;;
     --effort) shift 2 ;;
@@ -848,9 +972,32 @@ if [ ! -f "$SETTINGS" ]; then
   echo "missing settings file" >&2
   exit 2
 fi
-if [ -n "$SCHEMA" ] && [ ! -f "$SCHEMA" ]; then
-  echo "missing schema file" >&2
-  exit 3
+if [ ! -f ".agents/plugins.json" ]; then
+  echo "missing .agents/plugins.json" >&2
+  exit 5
+fi
+if ! grep -q "cad" ".agents/plugins.json"; then
+  echo "plugins.json missing cad exclusion" >&2
+  exit 6
+fi
+if [ ! -f ".agents/agents/chat-only/agent.md" ]; then
+  echo "missing chat-only agent.md" >&2
+  exit 7
+fi
+if [ -n "$SCHEMA" ]; then
+  if [ ! -f "$SCHEMA" ]; then
+    echo "missing schema file" >&2
+    exit 3
+  fi
+  if [ -n "$AGENT" ]; then
+    echo "must not pass --agent with --json-schema" >&2
+    exit 8
+  fi
+else
+  if [ "$AGENT" != "chat-only" ]; then
+    echo "expected --agent chat-only without schema, got '$AGENT'" >&2
+    exit 9
+  fi
 fi
 if [ "$INPUT_FMT" != "stream-json" ] || [ "$OUTPUT_FMT" != "stream-json" ]; then
   echo "expected stream-json input/output" >&2
@@ -863,8 +1010,8 @@ while IFS= read -r line; do
   TURN=$((TURN + 1))
   LEN=${#line}
   printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"pid=%s "}}\n' "$$"
-  printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"turn=%s len=%s"}}\n' "$TURN" "$LEN"
-  printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"pid=%s turn=%s len=%s","usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}}\n' "$CID" "$$" "$TURN" "$LEN"
+  printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"turn=%s len=%s agent=%s"}}\n' "$TURN" "$LEN" "${AGENT:-none}"
+  printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"pid=%s turn=%s len=%s agent=%s","num_turns":1,"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}}\n' "$CID" "$$" "$TURN" "$LEN" "${AGENT:-none}"
 done
 exit 0
 "#;
@@ -945,6 +1092,7 @@ exit 0
     }
     assert!(stream_cid.is_some());
     assert!(collected.contains("turn=1"));
+    assert!(collected.contains("agent=chat-only"));
 }
 
 #[cfg(unix)]

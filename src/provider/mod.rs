@@ -15,11 +15,15 @@ pub struct ProviderRequest {
     pub resume_conversation_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub thinking_tokens: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +32,7 @@ pub struct ProviderResponse {
     pub structured_output: Option<Value>,
     pub usage: ProviderUsage,
     pub conversation_id: Option<String>,
+    pub num_turns: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,4 +83,13 @@ pub trait CliProvider: Send + Sync {
         req: ProviderRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>;
     async fn evict_session(&self, _conversation_id: &str) {}
+    async fn resolve_cache_key(&self, model: Option<&str>, effort: Option<&str>) -> (String, String) {
+        let m = model
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let e = effort
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        (m, e)
+    }
 }

@@ -2,8 +2,9 @@ use crate::config::Config;
 use crate::limits::{Guardrails, LimitError};
 use crate::openai::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Choice,
-    ChunkChoice, ChunkDelta, ChunkFunctionCall, ChunkToolCall, MessageContent, ModelObject,
-    ModelsListResponse, OpenAiErrorResponse, ResponseMessage, Usage,
+    ChunkChoice, ChunkDelta, ChunkFunctionCall, ChunkToolCall, CompletionTokensDetails,
+    MessageContent, ModelObject, ModelsListResponse, OpenAiErrorResponse, PromptTokensDetails,
+    ResponseMessage, Usage,
 };
 use crate::prompt::{
     flatten_delta_messages, flatten_messages, parse_tool_envelope, tool_response_json_schema,
@@ -12,7 +13,7 @@ use crate::prompt::{
 use crate::provider::{
     CliProvider, ProviderError, ProviderRequest, ProviderResponse, ProviderUsage, StreamEvent,
 };
-use crate::session_cache::SessionCache;
+use crate::session_cache::{SessionCache, SessionLookup};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -157,14 +158,25 @@ fn map_provider_error(err: ProviderError) -> Response {
 }
 
 fn to_usage(u: ProviderUsage) -> Usage {
+    let prompt_tokens = u.input_tokens.saturating_add(u.cache_read_tokens);
+    let completion_tokens = u.output_tokens;
+    let total_tokens = if u.cache_read_tokens > 0 {
+        prompt_tokens.saturating_add(completion_tokens)
+    } else if u.total_tokens > 0 {
+        u.total_tokens
+    } else {
+        prompt_tokens.saturating_add(completion_tokens)
+    };
     Usage {
-        prompt_tokens: u.input_tokens,
-        completion_tokens: u.output_tokens,
-        total_tokens: if u.total_tokens > 0 {
-            u.total_tokens
-        } else {
-            u.input_tokens.saturating_add(u.output_tokens)
-        },
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        prompt_tokens_details: (u.cache_read_tokens > 0).then_some(PromptTokensDetails {
+            cached_tokens: u.cache_read_tokens,
+        }),
+        completion_tokens_details: (u.thinking_tokens > 0).then_some(CompletionTokensDetails {
+            reasoning_tokens: u.thinking_tokens,
+        }),
     }
 }
 
@@ -182,10 +194,14 @@ fn compute_turn_usage(raw: &ProviderUsage, prev: Option<&ProviderUsage>) -> Prov
     }
     let input = raw.input_tokens - p.input_tokens;
     let output = raw.output_tokens - p.output_tokens;
+    let cache_read = raw.cache_read_tokens.saturating_sub(p.cache_read_tokens);
+    let thinking = raw.thinking_tokens.saturating_sub(p.thinking_tokens);
     ProviderUsage {
         input_tokens: input,
         output_tokens: output,
         total_tokens: input.saturating_add(output),
+        cache_read_tokens: cache_read,
+        thinking_tokens: thinking,
     }
 }
 
@@ -366,10 +382,10 @@ async fn chat_completions_handler(
         .clone()
         .or_else(|| state.config.agy.default_model.clone())
         .unwrap_or_else(|| "default".to_string());
-    let effort_key = req
-        .reasoning_effort
-        .clone()
-        .or_else(|| state.config.agy.default_effort.clone());
+    let (cache_model, cache_effort) = state
+        .provider
+        .resolve_cache_key(req.model.as_deref(), req.reasoning_effort.as_deref())
+        .await;
     let include_usage = req
         .stream_options
         .as_ref()
@@ -380,7 +396,11 @@ async fn chat_completions_handler(
 
     let active_tools = tools_are_active(req.tools.as_deref(), req.tool_choice.as_ref());
     let json_schema = if active_tools {
-        Some(tool_response_json_schema())
+        if state.config.agy.prompt_tool_calling {
+            None
+        } else {
+            Some(tool_response_json_schema())
+        }
     } else {
         req.response_format.as_ref().and_then(|rf| {
             if rf.format_type == "json_schema" {
@@ -406,41 +426,54 @@ async fn chat_completions_handler(
         req.tool_choice.as_ref(),
     );
 
-    let cache_hit = state.session_cache.as_ref().and_then(|cache| {
-        cache.take_longest_prefix(
-            Some(model_name.as_str()),
-            effort_key.as_deref(),
+    let cache_lookup = match state.session_cache.as_ref() {
+        Some(cache) => cache.take_longest_prefix(
+            Some(cache_model.as_str()),
+            Some(cache_effort.as_str()),
             &schema_sig,
             &req.messages,
-        )
-    });
+            state.config.agy.allow_system_prompt_drift,
+        ),
+        None => SessionLookup::Miss("cache_disabled"),
+    };
 
-    let (prompt, resume_conversation_id, prev_usage) = if let Some(hit) = cache_hit {
-        let delta = flatten_delta_messages(
-            &req.messages[hit.split_index..],
-            req.tools.as_deref(),
-            req.tool_choice.as_ref(),
-        );
-        info!(
-            model = %model_name,
-            session_cache = "hit",
-            conversation_id = %hit.conversation_id,
-            prefix_msgs = hit.split_index,
-            delta_msgs = req.messages.len() - hit.split_index,
-            delta_bytes = delta.len(),
-            full_bytes = full_prompt.len(),
-            "using cached conversation prefix"
-        );
-        (delta, Some(hit.conversation_id), Some(hit.prev_usage))
-    } else {
-        info!(
-            model = %model_name,
-            session_cache = "miss",
-            total_msgs = req.messages.len(),
-            prompt_bytes = full_prompt.len(),
-            "starting fresh conversation turn"
-        );
-        (full_prompt.clone(), None, None)
+    let (prompt, resume_conversation_id, prev_usage, cache_label) = match cache_lookup {
+        SessionLookup::Hit(hit) => {
+            let delta = flatten_delta_messages(
+                &req.messages[hit.split_index..],
+                req.tools.as_deref(),
+                req.tool_choice.as_ref(),
+                hit.system_prompt_updated.as_deref(),
+            );
+            info!(
+                model = %model_name,
+                session_cache = "hit",
+                match_kind = hit.match_kind,
+                conversation_id = %hit.conversation_id,
+                prefix_msgs = hit.split_index,
+                delta_msgs = req.messages.len() - hit.split_index,
+                delta_bytes = delta.len(),
+                full_bytes = full_prompt.len(),
+                "using cached conversation prefix"
+            );
+            (
+                delta,
+                Some(hit.conversation_id),
+                Some(hit.prev_usage),
+                hit.match_kind,
+            )
+        }
+        SessionLookup::Miss(reason) => {
+            info!(
+                model = %model_name,
+                session_cache = "miss",
+                miss_reason = reason,
+                total_msgs = req.messages.len(),
+                prompt_bytes = full_prompt.len(),
+                "starting fresh conversation turn"
+            );
+            (full_prompt.clone(), None, None, reason)
+        }
     };
 
     let provider_req = ProviderRequest {
@@ -468,6 +501,16 @@ async fn chat_completions_handler(
                 None
             },
         );
+        info!(
+            model = %model_name,
+            session_cache = if used_resume { cache_label } else { "miss" },
+            input_tokens = turn_usage.input_tokens,
+            cache_read_tokens = turn_usage.cache_read_tokens,
+            output_tokens = turn_usage.output_tokens,
+            thinking_tokens = turn_usage.thinking_tokens,
+            num_turns = ?resp.num_turns,
+            "completed tool-enabled turn"
+        );
         let usage = to_usage(turn_usage);
 
         // Record updated conversation transcript (including generated tool call IDs) for next turn.
@@ -491,8 +534,8 @@ async fn chat_completions_handler(
             let mut next_history = req.messages;
             next_history.push(assistant_msg);
             cache.store(
-                Some(model_name.as_str()),
-                effort_key.as_deref(),
+                Some(cache_model.as_str()),
+                Some(cache_effort.as_str()),
                 &schema_sig,
                 &next_history,
                 cid,
@@ -561,6 +604,16 @@ async fn chat_completions_handler(
                 None
             },
         );
+        info!(
+            model = %model_name,
+            session_cache = if used_resume { cache_label } else { "miss" },
+            input_tokens = turn_usage.input_tokens,
+            cache_read_tokens = turn_usage.cache_read_tokens,
+            output_tokens = turn_usage.output_tokens,
+            thinking_tokens = turn_usage.thinking_tokens,
+            num_turns = ?resp.num_turns,
+            "completed chat turn"
+        );
 
         if let (Some(cache), Some(cid)) = (&state.session_cache, resp.conversation_id) {
             let mut next_history = req.messages;
@@ -572,8 +625,8 @@ async fn chat_completions_handler(
                 tool_call_id: None,
             });
             cache.store(
-                Some(model_name.as_str()),
-                effort_key.as_deref(),
+                Some(cache_model.as_str()),
+                Some(cache_effort.as_str()),
                 &schema_sig,
                 &next_history,
                 cid,
@@ -610,8 +663,8 @@ async fn chat_completions_handler(
     let session_cache = state.session_cache.clone();
     let provider_for_stream = state.provider.clone();
     let req_messages = req.messages;
-    let cache_model = model_name.clone();
-    let cache_effort = effort_key;
+    let stream_cache_model = cache_model;
+    let stream_cache_effort = cache_effort;
 
     let s = async_stream::stream! {
         // Hold concurrency permit until stream completes or client disconnects.
@@ -736,14 +789,34 @@ async fn chat_completions_handler(
                     tool_call_id: None,
                 });
                 cache.store(
-                    Some(cache_model.as_str()),
-                    cache_effort.as_deref(),
+                    Some(stream_cache_model.as_str()),
+                    Some(stream_cache_effort.as_str()),
                     &schema_sig,
                     &next_history,
                     cid,
                     last_raw_usage.clone().unwrap_or_default(),
                 );
             }
+        }
+
+        if let Some(ref raw_u) = last_raw_usage {
+            let turn_u = compute_turn_usage(
+                raw_u,
+                if used_resume {
+                    prev_usage.as_ref()
+                } else {
+                    None
+                },
+            );
+            info!(
+                model = %model_name,
+                session_cache = if used_resume { cache_label } else { "miss" },
+                input_tokens = turn_u.input_tokens,
+                cache_read_tokens = turn_u.cache_read_tokens,
+                output_tokens = turn_u.output_tokens,
+                thinking_tokens = turn_u.thinking_tokens,
+                "completed streaming turn"
+            );
         }
 
         yield Ok(sse_json(&ChatCompletionChunk {
@@ -903,28 +976,55 @@ mod tests {
             input_tokens: 100,
             output_tokens: 25,
             total_tokens: 125,
+            cache_read_tokens: 40,
+            thinking_tokens: 10,
         };
         assert_eq!(compute_turn_usage(&first, None).total_tokens, 125);
+        assert_eq!(compute_turn_usage(&first, None).cache_read_tokens, 40);
 
         let increased = ProviderUsage {
             input_tokens: 140,
             output_tokens: 55,
             total_tokens: 195,
+            cache_read_tokens: 110,
+            thinking_tokens: 22,
         };
         let delta = compute_turn_usage(&increased, Some(&first));
         assert_eq!(delta.input_tokens, 40);
         assert_eq!(delta.output_tokens, 30);
         assert_eq!(delta.total_tokens, 70);
+        assert_eq!(delta.cache_read_tokens, 70);
+        assert_eq!(delta.thinking_tokens, 12);
+
+        let openai_usage = to_usage(delta);
+        assert_eq!(openai_usage.prompt_tokens, 110);
+        assert_eq!(openai_usage.completion_tokens, 30);
+        assert_eq!(openai_usage.total_tokens, 140);
+        assert_eq!(
+            openai_usage.prompt_tokens_details.unwrap().cached_tokens,
+            70
+        );
+        assert_eq!(
+            openai_usage
+                .completion_tokens_details
+                .unwrap()
+                .reasoning_tokens,
+            12
+        );
 
         let equal = compute_turn_usage(&first, Some(&first));
         assert_eq!(equal.input_tokens, 0);
         assert_eq!(equal.output_tokens, 0);
         assert_eq!(equal.total_tokens, 0);
+        assert_eq!(equal.cache_read_tokens, 0);
+        assert_eq!(equal.thinking_tokens, 0);
 
         let reset = ProviderUsage {
             input_tokens: 30,
             output_tokens: 10,
             total_tokens: 40,
+            cache_read_tokens: 0,
+            thinking_tokens: 0,
         };
         let non_mono = compute_turn_usage(&reset, Some(&first));
         assert_eq!(non_mono.input_tokens, 30);
