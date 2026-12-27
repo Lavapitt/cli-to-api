@@ -532,6 +532,81 @@ async fn system_prompt_drift_hits_session_cache_and_sends_update() {
 }
 
 #[tokio::test]
+async fn persisted_session_cache_survives_server_restart() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cache_path = dir.path().join("sessions.json");
+
+    let mut cfg1 = Config::default();
+    cfg1.agy.session_cache_persist = true;
+    cfg1.agy.session_cache_path = Some(cache_path.to_string_lossy().into_owned());
+    let provider1 = Arc::new(MockProvider::simple("Got it"));
+    let app1 = build_app(cfg1, provider1.clone());
+
+    let turn1 = json!({
+        "model": "gemini-helium",
+        "messages": [
+            {"role": "system", "content": "Time: 10:00"},
+            {"role": "user", "content": "Persistent token test"}
+        ],
+        "stream": false
+    });
+    let r1 = app1
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(turn1.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert!(provider1
+        .last_request()
+        .unwrap()
+        .resume_conversation_id
+        .is_none());
+    drop(provider1);
+
+    // Simulate a server restart with a brand-new AppState & MockProvider.
+    let mut cfg2 = Config::default();
+    cfg2.agy.session_cache_persist = true;
+    cfg2.agy.session_cache_path = Some(cache_path.to_string_lossy().into_owned());
+    let provider2 = Arc::new(MockProvider::simple("Resumed reply"));
+    let app2 = build_app(cfg2, provider2.clone());
+
+    let turn2 = json!({
+        "model": "gemini-helium",
+        "messages": [
+            {"role": "system", "content": "Time: 10:30"},
+            {"role": "user", "content": "Persistent token test"},
+            {"role": "assistant", "content": "Got it"},
+            {"role": "user", "content": "Still there?"}
+        ],
+        "stream": false
+    });
+    let r2 = app2
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(turn2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let req2 = provider2.last_request().unwrap();
+    assert_eq!(req2.resume_conversation_id.as_deref(), Some("mock-conv-1"));
+    assert!(req2.prompt.contains("[SYSTEM UPDATE]\nTime: 10:30"));
+    assert!(req2.prompt.contains("Still there?"));
+    assert!(!req2.prompt.contains("Persistent token test"));
+}
+
+#[tokio::test]
 async fn session_cache_resumes_and_falls_back_cleanly_on_error() {
     let provider = Arc::new(MockProvider::simple("Answer 1"));
     let app = build_app(Config::default(), provider.clone());

@@ -164,6 +164,15 @@ async fn run(cli: Cli) -> Result<(), String> {
 
             cfg.validate().map_err(|e| e.to_string())?;
 
+            if cfg.agy.session_cache_enabled
+                && cfg.agy.session_cache_persist
+                && cfg.agy.session_cache_path.is_none()
+            {
+                cfg.agy.session_cache_path =
+                    cli_to_api::config::default_session_cache_path()
+                        .map(|p| p.to_string_lossy().into_owned());
+            }
+
             let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port)
                 .parse()
                 .map_err(|e| format!("invalid bind address: {e}"))?;
@@ -188,6 +197,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 timeout_secs = state.config.limits.request_timeout_secs,
                 auth_enabled = state.config.server.api_key.is_some(),
                 session_cache_enabled = state.session_cache.is_some(),
+                session_cache_path = ?state.config.agy.session_cache_path,
                 max_warm_workers,
                 "starting cli-to-api"
             );

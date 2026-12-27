@@ -1,10 +1,35 @@
 use crate::openai::{ChatMessage, ToolDefinition};
 use crate::provider::ProviderUsage;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{info, warn};
+
+const PERSIST_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSessionCache {
+    version: u32,
+    entries: Vec<PersistedEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedEntry {
+    model: String,
+    effort: String,
+    schema_sig_hex: String,
+    messages_hash_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_hash_hex: Option<String>,
+    conversation_id: String,
+    cumulative_usage: ProviderUsage,
+    last_used_epoch_secs: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
@@ -19,6 +44,7 @@ struct CachedEntry {
     conversation_id: String,
     cumulative_usage: ProviderUsage,
     last_used: Instant,
+    last_used_epoch_secs: u64,
     body_hash: Option<[u8; 32]>,
 }
 
@@ -40,15 +66,31 @@ pub enum SessionLookup {
 pub struct SessionCache {
     max_entries: usize,
     ttl: Duration,
+    persist_path: Option<PathBuf>,
     entries: Mutex<HashMap<SessionKey, CachedEntry>>,
 }
 
 impl SessionCache {
     pub fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self::with_persistence(max_entries, ttl, None)
+    }
+
+    pub fn with_persistence(
+        max_entries: usize,
+        ttl: Duration,
+        persist_path: Option<PathBuf>,
+    ) -> Self {
+        let entries = match persist_path.as_deref() {
+            Some(path) if max_entries > 0 && !ttl.is_zero() => {
+                load_persisted(path, max_entries, ttl)
+            }
+            _ => HashMap::new(),
+        };
         Self {
             max_entries,
             ttl,
-            entries: Mutex::new(HashMap::new()),
+            persist_path,
+            entries: Mutex::new(entries),
         }
     }
 
@@ -231,6 +273,7 @@ impl SessionCache {
         };
 
         let now = Instant::now();
+        let now_epoch = unix_now_secs();
         let mut map = self
             .entries
             .lock()
@@ -256,9 +299,13 @@ impl SessionCache {
                 conversation_id,
                 cumulative_usage,
                 last_used: now,
+                last_used_epoch_secs: now_epoch,
                 body_hash,
             },
         );
+        if let Some(ref path) = self.persist_path {
+            persist_locked(path, &map);
+        }
     }
 
     /// Removes all cached entries associated with `conversation_id`.
@@ -267,7 +314,13 @@ impl SessionCache {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = map.len();
         map.retain(|_, v| v.conversation_id != conversation_id);
+        if map.len() != before {
+            if let Some(ref path) = self.persist_path {
+                persist_locked(path, &map);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -281,6 +334,172 @@ impl SessionCache {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn encode_hex_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn load_persisted(
+    path: &Path,
+    max_entries: usize,
+    ttl: Duration,
+) -> HashMap<SessionKey, CachedEntry> {
+    if !path.exists() {
+        return HashMap::new();
+    }
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to read persisted session cache; starting empty");
+            return HashMap::new();
+        }
+    };
+    let parsed: PersistedSessionCache = match serde_json::from_str(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to parse persisted session cache; starting empty");
+            return HashMap::new();
+        }
+    };
+    if parsed.version != PERSIST_VERSION {
+        warn!(
+            path = %path.display(),
+            version = parsed.version,
+            expected = PERSIST_VERSION,
+            "ignoring persisted session cache with unsupported version"
+        );
+        return HashMap::new();
+    }
+
+    let now_instant = Instant::now();
+    let now_epoch = unix_now_secs();
+    let ttl_secs = ttl.as_secs();
+
+    let mut loaded: Vec<(SessionKey, CachedEntry)> = parsed
+        .entries
+        .into_iter()
+        .filter_map(|e| {
+            let elapsed_secs = now_epoch.saturating_sub(e.last_used_epoch_secs);
+            if elapsed_secs >= ttl_secs || e.conversation_id.trim().is_empty() {
+                return None;
+            }
+            let schema_sig = decode_hex_32(&e.schema_sig_hex)?;
+            let messages_hash = decode_hex_32(&e.messages_hash_hex)?;
+            let body_hash = match e.body_hash_hex.as_deref() {
+                Some(h) => Some(decode_hex_32(h)?),
+                None => None,
+            };
+            let last_used = now_instant
+                .checked_sub(Duration::from_secs(elapsed_secs))
+                .unwrap_or(now_instant);
+            Some((
+                SessionKey {
+                    model: e.model,
+                    effort: e.effort,
+                    schema_sig,
+                    messages_hash,
+                },
+                CachedEntry {
+                    conversation_id: e.conversation_id,
+                    cumulative_usage: e.cumulative_usage,
+                    last_used,
+                    last_used_epoch_secs: e.last_used_epoch_secs,
+                    body_hash,
+                },
+            ))
+        })
+        .collect();
+
+    loaded.sort_by_key(|a| std::cmp::Reverse(a.1.last_used_epoch_secs));
+    loaded.truncate(max_entries);
+
+    let count = loaded.len();
+    if count > 0 {
+        info!(path = %path.display(), entries = count, "loaded persisted session cache");
+    }
+    loaded.into_iter().collect()
+}
+
+fn persist_locked(path: &Path, map: &HashMap<SessionKey, CachedEntry>) {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Err(err) = std::fs::create_dir_all(parent) {
+        warn!(path = %path.display(), error = %err, "failed to create session cache directory");
+        return;
+    }
+
+    let entries: Vec<PersistedEntry> = map
+        .iter()
+        .map(|(k, v)| PersistedEntry {
+            model: k.model.clone(),
+            effort: k.effort.clone(),
+            schema_sig_hex: encode_hex_32(&k.schema_sig),
+            messages_hash_hex: encode_hex_32(&k.messages_hash),
+            body_hash_hex: v.body_hash.as_ref().map(encode_hex_32),
+            conversation_id: v.conversation_id.clone(),
+            cumulative_usage: v.cumulative_usage.clone(),
+            last_used_epoch_secs: v.last_used_epoch_secs,
+        })
+        .collect();
+
+    let payload = match serde_json::to_vec(&PersistedSessionCache {
+        version: PERSIST_VERSION,
+        entries,
+    }) {
+        Ok(b) => b,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to serialize session cache");
+            return;
+        }
+    };
+
+    let mut tmp = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(t) => t,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to create temp file for session cache");
+            return;
+        }
+    };
+    if let Err(err) = tmp.write_all(&payload).and_then(|_| tmp.flush()) {
+        warn!(path = %path.display(), error = %err, "failed to write temp session cache");
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = tmp.persist(path) {
+        warn!(path = %path.display(), error = %err, "failed to atomically persist session cache");
     }
 }
 
@@ -804,5 +1023,135 @@ mod tests {
 
         cache.invalidate_conversation("c3");
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn persists_and_reloads_hashes_without_plaintext() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("sessions.json");
+        let sig = SessionCache::hash_schema_context(None, None);
+
+        let cache = SessionCache::with_persistence(8, Duration::from_secs(3600), Some(path.clone()));
+        let turn1 = vec![
+            msg("system", "Secret system prompt 10:00"),
+            msg("user", "Super confidential phrase"),
+            msg("assistant", "Understood"),
+        ];
+        cache.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn1,
+            "conv-persist-1".to_string(),
+            ProviderUsage {
+                input_tokens: 120,
+                output_tokens: 15,
+                total_tokens: 135,
+                cache_read_tokens: 50,
+                thinking_tokens: 5,
+            },
+        );
+        drop(cache);
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("Super confidential phrase"));
+        assert!(!raw.contains("Secret system prompt"));
+        assert!(raw.contains("conv-persist-1"));
+
+        let reloaded =
+            SessionCache::with_persistence(8, Duration::from_secs(3600), Some(path.clone()));
+        let exact_next = vec![
+            msg("system", "Secret system prompt 10:00"),
+            msg("user", "Super confidential phrase"),
+            msg("assistant", "Understood"),
+            msg("user", "Follow up"),
+        ];
+        let hit = expect_hit(reloaded.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &exact_next,
+            true,
+        ));
+        assert_eq!(hit.conversation_id, "conv-persist-1");
+        assert_eq!(hit.match_kind, "exact");
+        assert_eq!(hit.prev_usage.cache_read_tokens, 50);
+
+        // Re-store and verify system_drift also survives reload.
+        reloaded.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &turn1,
+            "conv-persist-2".to_string(),
+            ProviderUsage::default(),
+        );
+        let reloaded2 =
+            SessionCache::with_persistence(8, Duration::from_secs(3600), Some(path.clone()));
+        let drift_next = vec![
+            msg("system", "Secret system prompt 10:05"),
+            msg("user", "Super confidential phrase"),
+            msg("assistant", "Understood"),
+            msg("user", "Follow up after drift"),
+        ];
+        let hit2 = expect_hit(reloaded2.take_longest_prefix(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &drift_next,
+            true,
+        ));
+        assert_eq!(hit2.conversation_id, "conv-persist-2");
+        assert_eq!(hit2.match_kind, "system_drift");
+        assert_eq!(
+            hit2.system_prompt_updated.as_deref(),
+            Some("Secret system prompt 10:05")
+        );
+    }
+
+    #[test]
+    fn skips_expired_entries_handles_corrupt_file_and_persists_invalidation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sessions.json");
+        let sig = SessionCache::hash_schema_context(None, None);
+
+        // Corrupt JSON falls back cleanly to empty cache.
+        std::fs::write(&path, "{not valid json").unwrap();
+        let empty =
+            SessionCache::with_persistence(8, Duration::from_secs(3600), Some(path.clone()));
+        assert!(empty.is_empty());
+
+        // Expired persisted entry is ignored on load.
+        let expired = PersistedSessionCache {
+            version: PERSIST_VERSION,
+            entries: vec![PersistedEntry {
+                model: "gemini-helium".to_string(),
+                effort: "low".to_string(),
+                schema_sig_hex: encode_hex_32(&sig),
+                messages_hash_hex: encode_hex_32(&sig),
+                body_hash_hex: None,
+                conversation_id: "conv-old".to_string(),
+                cumulative_usage: ProviderUsage::default(),
+                last_used_epoch_secs: unix_now_secs().saturating_sub(7200),
+            }],
+        };
+        std::fs::write(&path, serde_json::to_vec(&expired).unwrap()).unwrap();
+        let after_expiry =
+            SessionCache::with_persistence(8, Duration::from_secs(3600), Some(path.clone()));
+        assert!(after_expiry.is_empty());
+
+        // Invalidation removes entry from disk.
+        after_expiry.store(
+            Some("gemini-helium"),
+            Some("low"),
+            &sig,
+            &[msg("user", "A"), msg("assistant", "1")],
+            "conv-rm".to_string(),
+            ProviderUsage::default(),
+        );
+        after_expiry.invalidate_conversation("conv-rm");
+        let after_rm =
+            SessionCache::with_persistence(8, Duration::from_secs(3600), Some(path));
+        assert!(after_rm.is_empty());
     }
 }

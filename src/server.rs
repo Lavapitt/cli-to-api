@@ -48,9 +48,21 @@ impl AppState {
             && config.agy.session_cache_max_entries > 0
             && config.agy.session_cache_ttl_secs > 0
         {
-            Some(Arc::new(SessionCache::new(
+            let persist_path = if config.agy.session_cache_persist {
+                config
+                    .agy
+                    .session_cache_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(std::path::PathBuf::from)
+            } else {
+                None
+            };
+            Some(Arc::new(SessionCache::with_persistence(
                 config.agy.session_cache_max_entries,
                 std::time::Duration::from_secs(config.agy.session_cache_ttl_secs),
+                persist_path,
             )))
         } else {
             None

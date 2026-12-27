@@ -12,7 +12,7 @@ pub const HARD_MAX_TIMEOUT_SECS: u64 = 900;
 pub const HARD_MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 pub const HARD_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const HARD_MAX_SESSION_CACHE_ENTRIES: usize = 128;
-pub const HARD_MAX_SESSION_CACHE_TTL_SECS: u64 = 86_400;
+pub const HARD_MAX_SESSION_CACHE_TTL_SECS: u64 = 2_592_000;
 pub const HARD_MAX_WARM_WORKERS: usize = 4;
 pub const HARD_MAX_WARM_WORKER_TTL_SECS: u64 = 3_600;
 
@@ -95,8 +95,12 @@ pub struct AgyConfig {
     pub session_cache_enabled: bool,
     /// Maximum cached conversation prefixes kept in memory (hard ceiling: 128).
     pub session_cache_max_entries: usize,
-    /// Idle TTL in seconds for cached conversation prefixes.
+    /// Idle TTL in seconds for cached conversation prefixes (hard ceiling: 2592000 / 30 days).
     pub session_cache_ttl_secs: u64,
+    /// Persist session cache hash mappings to disk so chats resume the same `agy` conversation across restarts.
+    pub session_cache_persist: bool,
+    /// Optional explicit path for the persisted session cache JSON file (defaults to OS cache dir on `serve`).
+    pub session_cache_path: Option<String>,
     /// Maximum persistent warm `agy --input-format stream-json` workers kept alive (0 disables, hard ceiling: 4).
     #[serde(alias = "warm_workers")]
     pub max_warm_workers: usize,
@@ -128,7 +132,9 @@ impl Default for AgyConfig {
             extra_args: Vec::new(),
             session_cache_enabled: true,
             session_cache_max_entries: 32,
-            session_cache_ttl_secs: 1800,
+            session_cache_ttl_secs: 604_800,
+            session_cache_persist: true,
+            session_cache_path: None,
             max_warm_workers: 2,
             warm_worker_ttl_secs: 300,
             minimal_agent: true,
@@ -283,7 +289,9 @@ extra_args = []
 # Prefix-matched `--resume <conversation_id>` delta caching (falls back to full prompt on edit/branch)
 session_cache_enabled = true
 session_cache_max_entries = 32   # hard ceiling: 128
-session_cache_ttl_secs = 1800    # hard ceiling: 86400
+session_cache_ttl_secs = 604800  # hard ceiling: 2592000 (30 days)
+session_cache_persist = true     # persist hash -> conversation_id mappings on disk (no chat text stored)
+# session_cache_path = "~/.cache/cli-to-api/sessions.json"
 # Persistent warm `agy --input-format stream-json` workers kept alive between turns (0 disables)
 max_warm_workers = 2             # hard ceiling: 4
 warm_worker_ttl_secs = 300       # hard ceiling: 3600
@@ -294,6 +302,43 @@ prompt_tool_calling = true       # single-turn prompt JSON tool envelope instead
 allow_system_prompt_drift = true # keep live conversation_id on leading system-prompt updates
 # max_effort = "medium"          # optional ceiling: minimal|low|medium|high|xhigh|max|ultra
 "#
+    }
+}
+
+pub fn default_session_cache_path() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Some(std::path::PathBuf::from(dir).join("cli-to-api").join("sessions.json"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(
+                std::path::PathBuf::from(home)
+                    .join(".cache")
+                    .join("cli-to-api")
+                    .join("sessions.json"),
+            );
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                std::path::PathBuf::from(dir)
+                    .join("cli-to-api")
+                    .join("sessions.json"),
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                std::path::PathBuf::from(home)
+                    .join(".cache")
+                    .join("cli-to-api")
+                    .join("sessions.json"),
+            );
+        }
+        None
     }
 }
 
@@ -326,6 +371,9 @@ mod tests {
         assert!(cfg.validate().is_ok());
         assert!(cfg.agy.session_cache_enabled);
         assert_eq!(cfg.agy.session_cache_max_entries, 32);
+        assert_eq!(cfg.agy.session_cache_ttl_secs, 604_800);
+        assert!(cfg.agy.session_cache_persist);
+        assert!(cfg.agy.session_cache_path.is_none());
         assert_eq!(cfg.agy.max_warm_workers, 2);
         assert!(cfg.agy.minimal_agent);
         assert!(cfg.agy.exclude_global_plugins);
