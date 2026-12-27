@@ -696,11 +696,121 @@ fi
 section "Running cli-to-api check"
 "$BIN_PATH" check --config "$CONFIG_PATH" || true
 
+generate_hermes_yaml_from_agy() {
+  local agy_cmd="$1"
+  local base_url="$2"
+  local raw=""
+  raw="$("$agy_cmd" models 2>/dev/null || true)"
+  [[ -n "$raw" ]] || return 1
+
+  printf '%s\n' "$raw" | awk -v base_url="$base_url" '
+    function rank_of(e) {
+      if (e == "minimal") return 1
+      if (e == "low")     return 2
+      if (e == "medium")  return 3
+      if (e == "high")    return 4
+      if (e == "xhigh")   return 5
+      if (e == "max")     return 6
+      if (e == "ultra")   return 7
+      return 0
+    }
+    {
+      # Strip carriage-return spinner prefixes by keeping text after the last \r
+      n = split($0, cr_parts, "\r")
+      line = cr_parts[n]
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "" || tolower(line) ~ /^available models/ || line ~ /^---/) next
+      sub(/^[-*][[:space:]]+/, "", line)
+      if (index(line, "\t") > 0) {
+        split(line, tab_parts, "\t")
+        slug = tab_parts[1]
+      } else {
+        slug = line
+      }
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", slug)
+      if (slug == "") next
+
+      base = slug
+      eff = ""
+      suffixes[1] = "minimal"; suffixes[2] = "xhigh"; suffixes[3] = "medium"
+      suffixes[4] = "ultra";   suffixes[5] = "high";  suffixes[6] = "low"; suffixes[7] = "max"
+      for (i = 1; i <= 7; i++) {
+        sfx = "-" suffixes[i]
+        if (length(slug) > length(sfx) && substr(slug, length(slug) - length(sfx) + 1) == sfx) {
+          base = substr(slug, 1, length(slug) - length(sfx))
+          eff = suffixes[i]
+          break
+        }
+      }
+
+      if (!(base in seen_base)) {
+        seen_base[base] = 1
+        order[++n_models] = base
+      }
+      if (eff != "") {
+        key = base SUBSEP eff
+        if (!(key in seen_eff)) {
+          seen_eff[key] = 1
+          has_eff[base, rank_of(eff)] = eff
+        }
+      }
+    }
+    END {
+      if (n_models == 0) exit 1
+      def_model = order[1]
+      print "   model:"
+      print "     default: " def_model
+      print "     provider: custom:cli-to-api"
+      print "     base_url: " base_url
+      print ""
+      print "   custom_providers:"
+      print "     - name: cli-to-api"
+      print "       base_url: " base_url
+      print "       key_env: CLI_TO_API_KEY"
+      print "       api_mode: chat_completions"
+      print "       model: " def_model
+      print "       context_length: 128000"
+      print "       models:"
+      for (i = 1; i <= n_models; i++) {
+        m = order[i]
+        list = ""
+        for (r = 1; r <= 7; r++) {
+          if ((m, r) in has_eff) {
+            list = (list == "" ? has_eff[m, r] : list ", " has_eff[m, r])
+          }
+        }
+        if (list == "") list = "none"
+        print "         " m ":"
+        print "           reasoning_efforts: [" list "]"
+      }
+    }
+  '
+}
+
 CLIENT_HOST="$HOST"
 case "$HOST" in
   0.0.0.0|::|"[::]") CLIENT_HOST="127.0.0.1" ;;
 esac
+BASE_URL="http://${CLIENT_HOST}:${PORT}/v1"
 DISPLAY_KEY="${API_KEY:-<your-api-key>}"
+
+HERMES_YAML=""
+if HERMES_YAML="$("$BIN_PATH" hermes-config --config "$CONFIG_PATH" --base-url "$BASE_URL" --indent 3 2>/dev/null)" && [[ -n "$HERMES_YAML" ]]; then
+  :
+elif [[ -x "$AGY_BIN" ]] || command -v "$AGY_BIN" >/dev/null 2>&1; then
+  HERMES_YAML="$(generate_hermes_yaml_from_agy "$AGY_BIN" "$BASE_URL" || true)"
+fi
+
+if [[ -n "$HERMES_YAML" ]]; then
+  STEP2_BLOCK="2. Add this provider block to ~/.hermes/config.yaml (auto-detected from live agy models):
+
+${HERMES_YAML}"
+else
+  STEP2_BLOCK="2. No models were discovered yet (agy may not be signed in).
+   After running \`${AGY_BIN} login\`, generate your live Hermes config block with:
+
+   ${BIN_PATH} hermes-config --config \"${CONFIG_PATH}\" --base-url \"${BASE_URL}\""
+fi
 
 cat <<EOF
 
@@ -712,37 +822,7 @@ cat <<EOF
 
    CLI_TO_API_KEY=${DISPLAY_KEY}
 
-2. Add this provider block to ~/.hermes/config.yaml:
-
-   model:
-     default: gemini-4-neon
-     provider: custom:cli-to-api
-     base_url: http://${CLIENT_HOST}:${PORT}/v1
-
-   custom_providers:
-     - name: cli-to-api
-       base_url: http://${CLIENT_HOST}:${PORT}/v1
-       key_env: CLI_TO_API_KEY
-       api_mode: chat_completions
-       model: gemini-4-neon
-       context_length: 128000
-       models:
-         gemini-4-neon:
-           reasoning_efforts: [low, medium, high, xhigh]
-         gemini-4-carbon:
-           reasoning_efforts: [low, medium, high]
-         gemini-helium:
-           reasoning_efforts: [low, medium, high, xhigh]
-         gemini-4-hydrogen:
-           reasoning_efforts: [low, medium, high, xhigh]
-         gemini-pro-orchestrator-neon:
-           reasoning_efforts: [none]
-         gemini-pro-orchestrator:
-           reasoning_efforts: [none]
-         claude-opus-5-5:
-           reasoning_efforts: [low, medium, high]
-         claude-sonnet-5-5:
-           reasoning_efforts: [low, medium, high]
+${STEP2_BLOCK}
 
 3. Start cli-to-api:
 

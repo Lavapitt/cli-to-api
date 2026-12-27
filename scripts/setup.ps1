@@ -447,8 +447,103 @@ try {
   Write-Host "    Check reported an error; finish agy login and re-run check." -ForegroundColor Yellow
 }
 
+function Get-HermesYamlFromAgy {
+  param(
+    [string]$AgyCommand,
+    [string]$BaseUrl
+  )
+  try {
+    $rawLines = & $AgyCommand models 2>$null
+  } catch {
+    return $null
+  }
+  if (-not $rawLines) { return $null }
+
+  $effortOrder = @("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+  $suffixes = @("minimal", "xhigh", "medium", "ultra", "high", "low", "max")
+  $order = New-Object System.Collections.Generic.List[string]
+  $effortsMap = @{}
+
+  foreach ($rawLine in $rawLines) {
+    foreach ($subLine in ($rawLine -split "`r?`n")) {
+      $crParts = $subLine -split "`r"
+      $line = $crParts[$crParts.Length - 1].Trim()
+      if ([string]::IsNullOrWhiteSpace($line) -or $line.ToLowerInvariant().StartsWith("available models") -or $line.StartsWith("---")) {
+        continue
+      }
+      $line = ($line -replace '^[-*]\s+', '').Trim()
+      $slug = if ($line.Contains("`t")) { ($line -split "`t", 2)[0].Trim() } else { $line }
+      if ([string]::IsNullOrWhiteSpace($slug)) { continue }
+
+      $base = $slug
+      $eff = $null
+      foreach ($sfx in $suffixes) {
+        $needle = "-$sfx"
+        if ($slug.Length -gt $needle.Length -and $slug.EndsWith($needle)) {
+          $base = $slug.Substring(0, $slug.Length - $needle.Length)
+          $eff = $sfx
+          break
+        }
+      }
+
+      if (-not $effortsMap.ContainsKey($base)) {
+        $order.Add($base) | Out-Null
+        $effortsMap[$base] = New-Object System.Collections.Generic.List[string]
+      }
+      if ($eff -and -not $effortsMap[$base].Contains($eff)) {
+        $effortsMap[$base].Add($eff) | Out-Null
+      }
+    }
+  }
+
+  if ($order.Count -eq 0) { return $null }
+  $defaultModel = $order[0]
+  $out = New-Object System.Collections.Generic.List[string]
+  $out.Add("   model:") | Out-Null
+  $out.Add("     default: $defaultModel") | Out-Null
+  $out.Add("     provider: custom:cli-to-api") | Out-Null
+  $out.Add("     base_url: $BaseUrl") | Out-Null
+  $out.Add("") | Out-Null
+  $out.Add("   custom_providers:") | Out-Null
+  $out.Add("     - name: cli-to-api") | Out-Null
+  $out.Add("       base_url: $BaseUrl") | Out-Null
+  $out.Add("       key_env: CLI_TO_API_KEY") | Out-Null
+  $out.Add("       api_mode: chat_completions") | Out-Null
+  $out.Add("       model: $defaultModel") | Out-Null
+  $out.Add("       context_length: 128000") | Out-Null
+  $out.Add("       models:") | Out-Null
+  foreach ($m in $order) {
+    $sorted = @($effortOrder | Where-Object { $effortsMap[$m].Contains($_) })
+    $list = if ($sorted.Count -gt 0) { $sorted -join ", " } else { "none" }
+    $out.Add("         ${m}:") | Out-Null
+    $out.Add("           reasoning_efforts: [$list]") | Out-Null
+  }
+  return ($out -join "`r`n")
+}
+
 $ClientHost = if ($BindHost -in @("0.0.0.0", "::", "[::]")) { "127.0.0.1" } else { $BindHost }
+$BaseUrl = "http://${ClientHost}:$Port/v1"
 $DisplayKey = if ($ApiKey) { $ApiKey } else { "<your-api-key>" }
+
+$HermesYaml = $null
+try {
+  $cliOut = & $BinPath hermes-config --config $ConfigPath --base-url $BaseUrl --indent 3 2>$null
+  if ($LASTEXITCODE -eq 0 -and $cliOut) {
+    $HermesYaml = ($cliOut -join "`r`n")
+  }
+} catch {
+  $HermesYaml = $null
+}
+
+if (-not $HermesYaml -and ((Test-Path $AgyBin) -or (Get-Command $AgyBin -ErrorAction SilentlyContinue))) {
+  $HermesYaml = Get-HermesYamlFromAgy -AgyCommand $AgyBin -BaseUrl $BaseUrl
+}
+
+if ($HermesYaml) {
+  $Step2Block = "2. Add this provider block to config.yaml in that same Hermes folder (auto-detected from live agy models):`r`n`r`n$HermesYaml"
+} else {
+  $Step2Block = "2. No models were discovered yet (agy may not be signed in).`r`n   After running '$AgyBin login', generate your live Hermes config block with:`r`n`r`n   `"$BinPath`" hermes-config --config `"$ConfigPath`" --base-url `"$BaseUrl`""
+}
 
 Write-Host @"
 
@@ -460,37 +555,7 @@ Write-Host @"
 
    CLI_TO_API_KEY=$DisplayKey
 
-2. Add this provider block to config.yaml in that same Hermes folder:
-
-   model:
-     default: gemini-4-neon
-     provider: custom:cli-to-api
-     base_url: http://${ClientHost}:$Port/v1
-
-   custom_providers:
-     - name: cli-to-api
-       base_url: http://${ClientHost}:$Port/v1
-       key_env: CLI_TO_API_KEY
-       api_mode: chat_completions
-       model: gemini-4-neon
-       context_length: 128000
-       models:
-         gemini-4-neon:
-           reasoning_efforts: [low, medium, high, xhigh]
-         gemini-4-carbon:
-           reasoning_efforts: [low, medium, high]
-         gemini-helium:
-           reasoning_efforts: [low, medium, high, xhigh]
-         gemini-4-hydrogen:
-           reasoning_efforts: [low, medium, high, xhigh]
-         gemini-pro-orchestrator-neon:
-           reasoning_efforts: [none]
-         gemini-pro-orchestrator:
-           reasoning_efforts: [none]
-         claude-opus-5-5:
-           reasoning_efforts: [low, medium, high]
-         claude-sonnet-5-5:
-           reasoning_efforts: [low, medium, high]
+$Step2Block
 
 3. Start cli-to-api:
 

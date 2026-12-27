@@ -28,6 +28,14 @@ pub struct ModelCatalogEntry {
     pub supported_efforts: Vec<String>,
 }
 
+impl ModelCatalogEntry {
+    pub fn sorted_efforts(&self) -> Vec<String> {
+        let mut sorted = self.supported_efforts.clone();
+        sorted.sort_by_key(|e| effort_rank(e));
+        sorted
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkerConfigSig {
     model: Option<String>,
@@ -440,6 +448,34 @@ impl AgyProvider {
                 }
             }
         }
+        Vec::new()
+    }
+
+    pub async fn list_model_catalog(&self) -> Vec<ModelCatalogEntry> {
+        let fetched = self.fetch_models_catalog().await;
+        if !fetched.is_empty() {
+            let mut guard = self.catalog.write().await;
+            *guard = fetched.clone();
+            return fetched
+                .into_iter()
+                .map(|e| ModelCatalogEntry {
+                    supported_efforts: e.sorted_efforts(),
+                    base: e.base,
+                })
+                .collect();
+        }
+
+        if !self.configured_models.is_empty() {
+            let fallback = parse_models_catalog(&self.configured_models.join("\n"));
+            return fallback
+                .into_iter()
+                .map(|e| ModelCatalogEntry {
+                    supported_efforts: e.sorted_efforts(),
+                    base: e.base,
+                })
+                .collect();
+        }
+
         Vec::new()
     }
 
@@ -1907,8 +1943,13 @@ future-model-ultra\tFuture (Ultra)
             catalog[0].supported_efforts,
             vec!["high", "xhigh", "medium", "low"]
         );
+        assert_eq!(
+            catalog[0].sorted_efforts(),
+            vec!["low", "medium", "high", "xhigh"]
+        );
         assert_eq!(catalog[1].base, "gemini-pro-orchestrator");
         assert!(catalog[1].supported_efforts.is_empty());
+        assert!(catalog[1].sorted_efforts().is_empty());
         assert_eq!(catalog[2].base, "gemini-helium");
         assert_eq!(catalog[2].supported_efforts, vec!["low", "high"]);
         assert_eq!(catalog[3].base, "future-model");

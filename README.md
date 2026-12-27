@@ -89,7 +89,7 @@ Tested with **Hermes Agent v1.0.8**.
    CLI_TO_API_KEY=local-cli-to-api
    ```
 
-3. Configure the custom provider in `~/.hermes/config.yaml`:
+3. Configure the custom provider in `~/.hermes/config.yaml` (tip: run `cli-to-api hermes-config` to generate this block automatically from your account's live `agy models` and supported reasoning efforts):
 
    ```yaml
    model:
@@ -166,7 +166,8 @@ When a rate or concurrency limit is hit, the server responds with `429 Too Many 
 | --- | --- |
 | `cli-to-api serve` | Start the OpenAI-compatible HTTP server (`--config`, `--host`, `--port`, `--api-key`, `--allow-non-localhost`, `--agy-binary`, `--default-model`) |
 | `cli-to-api init` | Write a starter `cli-to-api.toml` (`--output`, `--force`) |
-| `cli-to-api check` | Verify `agy` is executable, authenticated, and list available models |
+| `cli-to-api check` | Verify `agy` is executable, authenticated, and list live models with their supported reasoning efforts |
+| `cli-to-api hermes-config` | Emit a ready-to-paste Hermes Agent YAML provider block generated from live `agy models` output (`--config`, `--agy-binary`, `--base-url`, `--key-env`, `--default-model`, `--context-length`, `--indent`) |
 
 ## Terms of Service & Disclaimer
 
